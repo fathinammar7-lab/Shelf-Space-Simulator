@@ -102,6 +102,7 @@ const App = () => {
   const [widthInput, setWidthInput] = useState('200');
   const [depthInput, setDepthInput] = useState('50');
   const [rowCountInput, setRowCountInput] = useState('4');
+  const [rowPlanInputs, setRowPlanInputs] = useState({});
   const hudRef = useRef({ visible: false, x: 0, y: 0, text: '' });
   const [, forceHud] = useState(0);
 
@@ -185,7 +186,28 @@ const App = () => {
     return map;
   }, [types]);
 
-  const fitsInRow = useCallback((item, rowIndex, x) => {
+  useEffect(() => {
+    setRowPlanInputs(prev => {
+      const next = {};
+      shelf.rows.forEach((_, idx) => {
+        const key = String(idx);
+        const existing = prev[key];
+        const fallback = types[0]?.id || '';
+        let typeId = existing?.typeId ?? fallback;
+        if (typeId && !typeMap.has(typeId)) {
+          typeId = fallback;
+        }
+        next[key] = {
+          typeId,
+          count: existing?.count ?? '1',
+          rotated: existing?.rotated ?? false
+        };
+      });
+      return next;
+    });
+  }, [shelf.rows, typeMap, types]);
+
+  const fitsInRow = useCallback((item, rowIndex, x, sourceItems = items) => {
     const t = typeMap.get(item.typeId); if (!t) return false;
     const row = shelf.rows[rowIndex]; if (!row) return false;
     const { w, h } = getOrientedDimensions(t, !!item.rotated);
@@ -195,7 +217,7 @@ const App = () => {
     if (x + w > shelf.width) return false;
     const targetStart = x;
     const targetEnd = x + w;
-    for (const other of items) {
+    for (const other of sourceItems) {
       if (other.id === item.id) continue; if (other.row !== rowIndex) continue;
       const to = typeMap.get(other.typeId); if (!to) continue;
       const otherDims = getOrientedDimensions(to, !!other.rotated);
@@ -239,7 +261,7 @@ const App = () => {
       let removed = 0;
       const next = prev.filter(it => {
         if (it.row === null) return true;
-        const ok = fitsInRow(it, it.row, typeof it.x === 'number' ? it.x : 0);
+        const ok = fitsInRow(it, it.row, typeof it.x === 'number' ? it.x : 0, prev);
         if (!ok) removed++;
         return ok;
       });
@@ -390,7 +412,8 @@ const App = () => {
       const maxX = Math.max(0, shelf.width - dims.w);
       const clampedX = clamp(baseX, 0, maxX);
       const candidate = { ...current, rotated: nextRotated, x: clampedX };
-      if (!fitsInRow(candidate, candidate.row, clampedX)) {
+      const simulated = prev.map((p, i) => i === idx ? candidate : p);
+      if (!fitsInRow(candidate, candidate.row, clampedX, simulated)) {
         failed = true;
         return prev;
       }
@@ -409,6 +432,83 @@ const App = () => {
       setTimeout(saveAll, 0);
     }
   }, [fitsInRow, saveAll, setStatus, shelf.rows, shelf.width, typeMap]);
+
+  const autoPopulateRow = useCallback((rowIndex, typeId, count, rotatedOption) => {
+    const type = typeMap.get(typeId);
+    if (!type) {
+      setToast('Select a product type first');
+      setTimeout(() => setToast(''), 1600);
+      return false;
+    }
+    const total = Number.isFinite(count) ? Math.floor(count) : 0;
+    if (total <= 0) {
+      setToast('Enter a positive item count');
+      setTimeout(() => setToast(''), 1600);
+      return false;
+    }
+    const row = shelf.rows[rowIndex];
+    if (!row) {
+      setToast('Row not found');
+      setTimeout(() => setToast(''), 1600);
+      return false;
+    }
+    const dims = getOrientedDimensions(type, !!rotatedOption);
+    if (dims.h > row.height || dims.w > shelf.width) {
+      setToast('❌ Item does not fit in this row');
+      setTimeout(() => setToast(''), 1600);
+      return false;
+    }
+
+    let result = { success: false, added: 0 };
+    setItems(prev => {
+      const working = [...prev];
+      const addedItems = [];
+
+      for (let i = 0; i < total; i++) {
+        const baseItem = { id: uid(), typeId, row: rowIndex, rotated: !!rotatedOption, x: 0 };
+        const rowItems = working.filter(it => it.row === rowIndex);
+        const candidateStarts = new Set([0]);
+        rowItems.forEach(it => {
+          const itType = typeMap.get(it.typeId);
+          if (!itType) return;
+          const itDims = getOrientedDimensions(itType, !!it.rotated);
+          const start = typeof it.x === 'number' ? it.x : 0;
+          candidateStarts.add(start + itDims.w);
+        });
+        const maxStart = Math.max(0, shelf.width - dims.w);
+        const sortedStarts = Array.from(candidateStarts).sort((a, b) => a - b);
+        let placed = false;
+        for (const start of sortedStarts) {
+          const x = clamp(start, 0, maxStart);
+          const candidate = { ...baseItem, x };
+          const simulated = [...working, candidate];
+          if (fitsInRow(candidate, rowIndex, x, simulated)) {
+            working.push(candidate);
+            addedItems.push(candidate);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) {
+          result = { success: false, added: addedItems.length };
+          return prev;
+        }
+      }
+
+      result = { success: true, added: addedItems.length };
+      return working;
+    });
+
+    if (result.success) {
+      setStatus('Edited');
+      setTimeout(saveAll, 0);
+      return true;
+    }
+
+    setToast('❌ Not enough space for that many items');
+    setTimeout(() => setToast(''), 1600);
+    return false;
+  }, [fitsInRow, saveAll, shelf.rows, shelf.width, typeMap]);
 
   const cssEscapeUrl = (u) => u.replace(/"/g, '\\"');
 
@@ -636,6 +736,73 @@ const App = () => {
                       setStatus('Edited');
                       setTimeout(() => { validateAllItems(); saveAll(); }, 0);
                     }}>Del</button>
+                  </div>
+                  <div style={{ gridColumn: '1 / -1', marginTop: 12, display: 'grid', gap: 6 }}>
+                    <div className="type-meta" style={{ fontSize: 11 }}>Auto place products</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 80px', gap: 8 }}>
+                      <select
+                        value={(rowPlanInputs[String(idx)]?.typeId) ?? ''}
+                        onChange={e => {
+                          const value = e.target.value;
+                          setRowPlanInputs(prev => {
+                            const key = String(idx);
+                            const current = prev[key] ?? { typeId: types[0]?.id || '', count: '1', rotated: false };
+                            return { ...prev, [key]: { ...current, typeId: value } };
+                          });
+                        }}
+                      >
+                        <option value="" disabled>Select product</option>
+                        {types.map(t => (
+                          <option key={t.id} value={t.id}>{t.name}</option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={1}
+                        value={(rowPlanInputs[String(idx)]?.count) ?? '1'}
+                        onChange={e => {
+                          const value = e.target.value;
+                          setRowPlanInputs(prev => {
+                            const key = String(idx);
+                            const current = prev[key] ?? { typeId: types[0]?.id || '', count: '1', rotated: false };
+                            return { ...prev, [key]: { ...current, count: value } };
+                          });
+                        }}
+                      />
+                    </div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+                      <input
+                        type="checkbox"
+                        checked={!!(rowPlanInputs[String(idx)]?.rotated)}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          setRowPlanInputs(prev => {
+                            const key = String(idx);
+                            const current = prev[key] ?? { typeId: types[0]?.id || '', count: '1', rotated: false };
+                            return { ...prev, [key]: { ...current, rotated: checked } };
+                          });
+                        }}
+                      />
+                      Rotate 90°
+                    </label>
+                    <button
+                      className="btn"
+                      disabled={!types.length || !rowPlanInputs[String(idx)]?.typeId || Number(rowPlanInputs[String(idx)]?.count) <= 0}
+                      onClick={() => {
+                        const key = String(idx);
+                        const plan = rowPlanInputs[key] ?? { typeId: types[0]?.id || '', count: '1', rotated: false };
+                        const countVal = Number(plan.count);
+                        const success = autoPopulateRow(idx, plan.typeId, countVal, plan.rotated);
+                        if (success) {
+                          setRowPlanInputs(prev => ({
+                            ...prev,
+                            [key]: { ...plan, count: '1' }
+                          }));
+                        }
+                      }}
+                    >
+                      Add To Row
+                    </button>
                   </div>
                 </div>
               ))}
