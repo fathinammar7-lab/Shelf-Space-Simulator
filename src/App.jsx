@@ -21,7 +21,7 @@ const defaultShelf = {
 const uid = () => Math.random().toString(36).slice(2, 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-const DraggableItem = ({ id, className, style, children }) => {
+const DraggableItem = ({ id, className, style, children, ...rest }) => {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id });
   const combinedClass = `${className}${isDragging ? ' dragging' : ''}`;
   const translate = transform ? CSS.Translate.toString(transform) : undefined;
@@ -34,13 +34,18 @@ const DraggableItem = ({ id, className, style, children }) => {
     finalStyle.zIndex = Math.max(2000000, (style && typeof style.zIndex === 'number') ? style.zIndex : (Number(style?.zIndex) || 0));
   }
   return (
-    <div ref={setNodeRef} className={combinedClass} style={finalStyle} {...listeners} {...attributes}>
+    <div ref={setNodeRef} className={combinedClass} style={finalStyle} {...listeners} {...attributes} {...rest}>
       {children}
     </div>
   );
 };
 
-const ShelfRow = ({ idx, row, rowsRef, cm2px, shelfWidth, highlight, invalid, children }) => {
+const getOrientedDimensions = (type, rotated) => {
+  if (!type) return { w: 0, h: 0 };
+  return rotated ? { w: type.h, h: type.w } : { w: type.w, h: type.h };
+};
+
+const ShelfRow = ({ idx, row, rowsRef, cm2px, highlight, invalid, children }) => {
   const { setNodeRef } = useDroppable({ id: `row-${idx}` });
   const assignRef = useCallback((node) => {
     setNodeRef(node);
@@ -61,7 +66,6 @@ const ShelfRow = ({ idx, row, rowsRef, cm2px, shelfWidth, highlight, invalid, ch
         <div className="backshade"></div>
         <div className="plane"></div>
         <div className="lip"></div>
-        <div className="measure">{shelfWidth}cm · {row.height}cm / {row.depth}cm</div>
       </div>
       {children}
     </div>
@@ -118,7 +122,16 @@ const App = () => {
       const its = JSON.parse(localStorage.getItem(LS_KEYS.ITEMS) || 'null');
       if (cfg) { setScale(cfg.scale ?? 4); setShelf(cfg.shelf ?? defaultShelf); }
       if (tps) setTypes(tps);
-      if (its) setItems(its);
+      if (its) {
+        const normalized = its.map(it => ({
+          id: typeof it.id === 'string' ? it.id : uid(),
+          typeId: it.typeId,
+          row: typeof it.row === 'number' ? it.row : null,
+          x: typeof it.x === 'number' ? it.x : 0,
+          rotated: !!it.rotated
+        }));
+        setItems(normalized);
+      }
     } catch (e) { /* noop */ }
   }, []);
 
@@ -166,74 +179,49 @@ const App = () => {
 
   const totalShelfHeight = useMemo(() => shelf.rows.reduce((a, r) => a + r.height, 0), [shelf.rows]);
 
-  const rectOverlap = (a, b) => a.x1 < b.x2 && a.x2 > b.x1 && a.z1 < b.z2 && a.z2 > b.z1;
+  const typeMap = useMemo(() => {
+    const map = new Map();
+    types.forEach(t => map.set(t.id, t));
+    return map;
+  }, [types]);
 
-  const fitsInRow = useCallback((item, rowIndex, x, z) => {
-    const t = types.find(tt => tt.id === item.typeId); if (!t) return false;
+  const fitsInRow = useCallback((item, rowIndex, x) => {
+    const t = typeMap.get(item.typeId); if (!t) return false;
     const row = shelf.rows[rowIndex]; if (!row) return false;
-    if (t.h > row.height) return false;
-    if (t.w > shelf.width) return false;
-    if (t.d > row.depth) return false;
-    if (x < 0 || z < 0) return false;
-    if (x + t.w > shelf.width) return false;
-    if (z + t.d > row.depth) return false;
-    const target = { x1: x, x2: x + t.w, z1: z, z2: z + t.d };
+    const { w, h } = getOrientedDimensions(t, !!item.rotated);
+    if (h > row.height) return false;
+    if (w > shelf.width) return false;
+    if (x < 0) return false;
+    if (x + w > shelf.width) return false;
+    const targetStart = x;
+    const targetEnd = x + w;
     for (const other of items) {
       if (other.id === item.id) continue; if (other.row !== rowIndex) continue;
-      const to = types.find(tt => tt.id === other.typeId); if (!to) continue;
-      const r = { x1: other.x, x2: other.x + to.w, z1: other.z, z2: other.z + to.d };
-      if (rectOverlap(target, r)) return false;
+      const to = typeMap.get(other.typeId); if (!to) continue;
+      const otherDims = getOrientedDimensions(to, !!other.rotated);
+      const otherStart = typeof other.x === 'number' ? other.x : 0;
+      const otherEnd = otherStart + otherDims.w;
+      const overlapX = !(targetEnd <= otherStart || targetStart >= otherEnd);
+      if (overlapX) return false;
     }
     return true;
-  }, [items, shelf.rows, shelf.width, types]);
+  }, [items, shelf.rows, shelf.width, typeMap]);
 
-  // Compute the nearest available depth (z) position for an item at x-range without overlapping others
-  const findAvailableZ = useCallback((rowIndex, x, wCm, dCm, excludeId) => {
-    const row = shelf.rows[rowIndex]; if (!row) return null;
-    const x1 = x, x2 = x + wCm;
-    // Collect occupied depth segments for items that overlap in x-range
-    const occ = [];
-    for (const it of items) {
-      if (excludeId && it.id === excludeId) continue;
-      if (it.row !== rowIndex) continue;
-      const t = types.find(tt => tt.id === it.typeId); if (!t) continue;
-      const ox1 = it.x, ox2 = it.x + t.w;
-      const overlapX = !(x2 <= ox1 || x1 >= ox2);
-      if (!overlapX) continue;
-      occ.push([it.z, it.z + t.d]);
-    }
-    // Normalize and sort by start
-    occ.sort((a, b) => a[0] - b[0]);
-    // Greedy scan to find first gap that fits dCm within [0, row.depth]
-    let z = 0;
-    for (const [s, e] of occ) {
-      if (z + dCm <= s) break; // fits before this segment
-      z = Math.max(z, e);
-      if (z > row.depth) return null;
-    }
-    if (z + dCm <= row.depth) return z;
-    return null;
-  }, [items, shelf.rows, types]);
-
-  const proposePlacement = useCallback((item, rowInfo, clientX, clientY) => {
-    const t = types.find(tt => tt.id === item.typeId); if (!t) return { valid: false, rowIndex: rowInfo.index, x: 0, z: 0 };
+  const proposePlacement = useCallback((item, rowInfo, clientX) => {
+    const t = typeMap.get(item.typeId); if (!t) return { valid: false, rowIndex: rowInfo.index, x: 0 };
+    const dims = getOrientedDimensions(t, !!item.rotated);
     const { rect, index } = rowInfo;
     const localXpx = clamp(clientX - rect.left, 0, rect.width);
     // Center under cursor horizontally and clamp within shelf width
-    let x = px2cm(localXpx) - t.w / 2; x = clamp(x, 0, shelf.width - t.w);
-
-    // Choose a depth that respects existing items at this x-range
-    let z = findAvailableZ(index, x, t.w, t.d, item.id);
-    if (z == null) {
-      // Fallback to pointer-derived depth within limits
-      const localYpx = clamp(clientY - rect.top, 0, rect.height);
-      const fromBottom = rect.height - localYpx; // px from front edge
-      z = clamp(px2cm(fromBottom) - t.d / 2, 0, rowInfo.row.depth - t.d);
+    if (dims.w > shelf.width) {
+      return { valid: false, rowIndex: index, x: 0 };
     }
+    let x = px2cm(localXpx) - dims.w / 2; x = clamp(x, 0, shelf.width - dims.w);
 
-    const valid = fitsInRow(item, index, x, z);
-    return { valid, rowIndex: index, x, z };
-  }, [findAvailableZ, fitsInRow, px2cm, shelf.width, types]);
+    const candidate = { ...item, x };
+    const valid = fitsInRow(candidate, index, x);
+    return { valid, rowIndex: index, x };
+  }, [fitsInRow, px2cm, shelf.width, typeMap]);
 
   const findRowUnderPointer = useCallback((clientX, clientY) => {
     for (const [index, el] of rowsRef.current.entries()) {
@@ -251,7 +239,7 @@ const App = () => {
       let removed = 0;
       const next = prev.filter(it => {
         if (it.row === null) return true;
-        const ok = fitsInRow(it, it.row, it.x, it.z);
+        const ok = fitsInRow(it, it.row, typeof it.x === 'number' ? it.x : 0);
         if (!ok) removed++;
         return ok;
       });
@@ -321,9 +309,8 @@ const App = () => {
     let invalid = false;
     const dragItem = dragState.item;
     if (rowInfo && dragItem) {
-      const prop = proposePlacement(dragItem, rowInfo, pointer.x, pointer.y);
-      const t = types.find(tt => tt.id === dragItem.typeId);
-      text = `Row ${rowInfo.index + 1} · x:${prop.x.toFixed(1)}cm z:${prop.z.toFixed(1)}cm ${prop.valid ? '✅ fits' : '❌ no fit'}\nRow depth:${rowInfo.row.depth}cm Item d:${t?.d ?? 0}cm`;
+      const prop = proposePlacement(dragItem, rowInfo, pointer.x);
+      text = `Row ${rowInfo.index + 1} · x:${prop.x.toFixed(1)}cm ${prop.valid ? '✅ fits' : '❌ no fit'}`;
       invalid = !prop.valid;
       setHoverRow({ index: rowInfo.index, invalid });
     } else {
@@ -331,7 +318,7 @@ const App = () => {
     }
     hudRef.current = { visible: true, x: pointer.x, y: pointer.y, text };
     forceHud(x => x + 1);
-  }, [findRowUnderPointer, forceHud, pointerFromState, proposePlacement, types]);
+  }, [findRowUnderPointer, forceHud, pointerFromState, proposePlacement]);
 
   const handleDragEnd = useCallback((event) => {
     const dragState = activeDragRef.current;
@@ -356,9 +343,9 @@ const App = () => {
     } : null);
 
     if (rowInfo && pointerForPlacement) {
-      const prop = proposePlacement(dragItem, rowInfo, pointerForPlacement.x, pointerForPlacement.y);
+      const prop = proposePlacement(dragItem, rowInfo, pointerForPlacement.x);
       if (prop.valid) {
-        setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: prop.rowIndex, x: prop.x, z: prop.z } : p));
+        setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: prop.rowIndex, x: prop.x } : p));
         setStatus('Edited');
         setTimeout(saveAll, 0);
         cleanupDrag();
@@ -370,7 +357,7 @@ const App = () => {
       return;
     }
 
-    setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: null, x: 0, z: 0 } : p));
+    setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: null, x: 0 } : p));
     setStatus('Edited');
     setTimeout(saveAll, 0);
     cleanupDrag();
@@ -379,6 +366,49 @@ const App = () => {
   const handleDragCancel = useCallback(() => {
     cleanupDrag();
   }, [cleanupDrag]);
+
+  const toggleItemRotation = useCallback((itemId) => {
+    let rotated = false;
+    let failed = false;
+    setItems(prev => {
+      const idx = prev.findIndex(it => it.id === itemId);
+      if (idx === -1) return prev;
+      const current = prev[idx];
+      const type = typeMap.get(current.typeId);
+      if (!type) return prev;
+      const nextRotated = !current.rotated;
+      if (current.row === null || typeof current.row !== 'number') {
+        rotated = true;
+        const next = prev.slice();
+        next[idx] = { ...current, rotated: nextRotated };
+        return next;
+      }
+      const row = shelf.rows[current.row];
+      if (!row) return prev;
+      const dims = getOrientedDimensions(type, nextRotated);
+      const baseX = typeof current.x === 'number' ? current.x : 0;
+      const maxX = Math.max(0, shelf.width - dims.w);
+      const clampedX = clamp(baseX, 0, maxX);
+      const candidate = { ...current, rotated: nextRotated, x: clampedX };
+      if (!fitsInRow(candidate, candidate.row, clampedX)) {
+        failed = true;
+        return prev;
+      }
+      rotated = true;
+      const next = prev.slice();
+      next[idx] = candidate;
+      return next;
+    });
+    if (failed) {
+      setToast('❌ Rotation does not fit in this spot');
+      setTimeout(() => setToast(''), 1600);
+      return;
+    }
+    if (rotated) {
+      setStatus('Edited');
+      setTimeout(saveAll, 0);
+    }
+  }, [fitsInRow, saveAll, setStatus, shelf.rows, shelf.width, typeMap]);
 
   const cssEscapeUrl = (u) => u.replace(/"/g, '\\"');
 
@@ -446,7 +476,7 @@ const App = () => {
         .shelf-sim .row.highlight { outline:2px dashed rgba(103,212,255,.6); outline-offset:2px; }
         .shelf-sim .row.invalid { outline-color: rgba(255,93,115,.8); }
         .shelf-sim .toast { position:fixed; left:50%; transform:translateX(-50%); bottom:18px; background: rgba(13,16,24,.92); border:1px solid #2a3a57; padding:10px 12px; border-radius:10px; font-size:12px; z-index:100000; }
-      `}</style>
+      `}</style>  
 
       <header>
         <h1>🛒 Supermarket Shelf Space Simulator — <span>{status}</span></h1>
@@ -676,7 +706,7 @@ const App = () => {
                   <div style={{ display: 'grid', gap: 6 }}>
                     <button className="btn" onClick={() => {
                       const typeId = t.id;
-                      setItems(prev => [...prev, { id: uid(), typeId, row: null, x: 0, z: 0 }]);
+                      setItems(prev => [...prev, { id: uid(), typeId, row: null, x: 0, rotated: false }]);
                       setTimeout(saveAll, 0);
                     }}>Spawn</button>
                     <button className="btn bad" onClick={() => {
@@ -706,19 +736,17 @@ const App = () => {
                     row={row}
                     rowsRef={rowsRef}
                     cm2px={cm2px}
-                    shelfWidth={shelf.width}
                     highlight={hoverRow && hoverRow.index === idx}
                     invalid={hoverRow && hoverRow.index === idx && hoverRow.invalid}
                   >
                     {items.filter(it => it.row === idx).map(it => {
                       const t = types.find(tt => tt.id === it.typeId);
                       if (!t) return null;
-                      const w = cm2px(t.w);
-                      const h = cm2px(t.h);
-                      const left = cm2px(it.x);
+                      const dims = getOrientedDimensions(t, !!it.rotated);
+                      const w = cm2px(dims.w);
+                      const h = cm2px(dims.h);
+                      const left = cm2px(typeof it.x === 'number' ? it.x : 0);
                       const top = cm2px(row.height) - h;
-                      const brightness = 1 - 0.4 * clamp(it.z / Math.max(1, row.depth), 0, 1);
-                      const zLayer = 10000 - Math.floor(it.z * 10);
                       return (
                         <DraggableItem
                           key={it.id}
@@ -730,12 +758,16 @@ const App = () => {
                             height: `${h}px`,
                             left: `${left}px`,
                             top: `${top}px`,
-                            filter: `brightness(${brightness.toFixed(3)})`,
-                            zIndex: 100000 + idx * 10000 + zLayer
+                            zIndex: 100000 + idx * 1000
+                          }}
+                          onDoubleClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            toggleItemRotation(it.id);
                           }}
                         >
                           <div className="img" style={t.img ? { backgroundImage: `url('${cssEscapeUrl(t.img)}')` } : { background: t.color }} />
-                          <div className="label">{t.name} — {t.w}×{t.h}×{t.d}cm</div>
+                          <div className="label">{t.name}</div>
                         </DraggableItem>
                       );
                     })}
@@ -782,14 +814,20 @@ const App = () => {
               {items.filter(it => it.row === null).map(it => {
                 const t = types.find(tt => tt.id === it.typeId);
                 if (!t) return null;
-                const w = Math.max(60, Math.min(130, cm2px(t.w)));
-                const h = Math.max(36, Math.min(160, cm2px(t.h)));
+                const dims = getOrientedDimensions(t, !!it.rotated);
+                const w = Math.max(60, Math.min(130, cm2px(dims.w)));
+                const h = Math.max(36, Math.min(160, cm2px(dims.h)));
                 return (
                   <div key={it.id} style={{ position: 'relative', height: `${h}px` }}>
                     <DraggableItem
                       id={it.id}
                       className="item"
                       style={{ position: 'absolute', left: 0, top: 0, width: `${w}px`, height: `${h}px`, zIndex: 1000000 }}
+                      onDoubleClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        toggleItemRotation(it.id);
+                      }}
                     >
                       <div className="img" style={t.img ? { backgroundImage: `url('${cssEscapeUrl(t.img)}')` } : { background: t.color }} />
                       <div className="label">{t.name}</div>
@@ -798,7 +836,7 @@ const App = () => {
                 );
               })}
             </PileArea>
-            <div className="hint">Drop outside the shelf to return an item here.</div>
+            <div className="hint">Drop outside the shelf to return an item here. Double-click an item to rotate 90°.</div>
           </div>
           )}
         </aside>
