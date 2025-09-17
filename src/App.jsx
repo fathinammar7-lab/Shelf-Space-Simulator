@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DndContext, MouseSensor, TouchSensor, useDroppable, useDraggable, useSensor, useSensors } from '@dnd-kit/core';
+import { CSS } from '@dnd-kit/utilities';
 
 const LS_KEYS = {
   CONFIG: 'shelfSim.config.v1',
@@ -19,6 +21,66 @@ const defaultShelf = {
 const uid = () => Math.random().toString(36).slice(2, 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
+const DraggableItem = ({ id, className, style, children }) => {
+  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id });
+  const combinedClass = `${className}${isDragging ? ' dragging' : ''}`;
+  const translate = transform ? CSS.Translate.toString(transform) : undefined;
+  const finalStyle = style ? { ...style } : {};
+  if (translate !== undefined) {
+    finalStyle.transform = translate;
+  }
+  if (isDragging) {
+    finalStyle.transition = 'transform 0s';
+    finalStyle.zIndex = Math.max(2000000, (style && typeof style.zIndex === 'number') ? style.zIndex : (Number(style?.zIndex) || 0));
+  }
+  return (
+    <div ref={setNodeRef} className={combinedClass} style={finalStyle} {...listeners} {...attributes}>
+      {children}
+    </div>
+  );
+};
+
+const ShelfRow = ({ idx, row, rowsRef, cm2px, shelfWidth, highlight, invalid, children }) => {
+  const { setNodeRef } = useDroppable({ id: `row-${idx}` });
+  const assignRef = useCallback((node) => {
+    setNodeRef(node);
+    if (node) {
+      rowsRef.current.set(idx, node);
+    } else {
+      rowsRef.current.delete(idx);
+    }
+  }, [idx, rowsRef, setNodeRef]);
+
+  return (
+    <div
+      ref={assignRef}
+      className={`row ${highlight ? 'highlight' : ''} ${highlight && invalid ? 'invalid' : ''}`}
+      style={{ height: `${cm2px(row.height)}px` }}
+    >
+      <div className="inner">
+        <div className="backshade"></div>
+        <div className="plane"></div>
+        <div className="lip"></div>
+        <div className="measure">{shelfWidth}cm · {row.height}cm / {row.depth}cm</div>
+      </div>
+      {children}
+    </div>
+  );
+};
+
+const PileArea = ({ children }) => {
+  const { setNodeRef, isOver } = useDroppable({ id: 'pile' });
+  return (
+    <div
+      ref={setNodeRef}
+      className="pile"
+      style={isOver ? { outline: '2px dashed rgba(103,212,255,.6)', outlineOffset: '4px', borderRadius: '12px' } : undefined}
+    >
+      {children}
+    </div>
+  );
+};
+
 const App = () => {
   const [scale, setScale] = useState(4);
   const [shelf, setShelf] = useState(defaultShelf);
@@ -28,6 +90,7 @@ const App = () => {
   const [toast, setToast] = useState('');
 
   const [hoverRow, setHoverRow] = useState(null); // { index, invalid }
+  const activeDragRef = useRef(null);
   // Collapsible sidebars
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
@@ -39,8 +102,10 @@ const App = () => {
   const [, forceHud] = useState(0);
 
   const rowsRef = useRef(new Map()); // index -> HTMLElement
-  const itemNodesRef = useRef(new Map()); // id -> HTMLElement
-  const dragRef = useRef(null); // { id, startX, startY, dx, dy }
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 2 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 120, tolerance: 8 } })
+  );
 
   const cm2px = useCallback((cm) => cm * scale, [scale]);
   const px2cm = useCallback((px) => px / scale, [scale]);
@@ -198,68 +263,122 @@ const App = () => {
     });
   }, [fitsInRow]);
 
-  const onPointerDownItem = useCallback((e, it) => {
-    e.preventDefault();
-    const node = itemNodesRef.current.get(it.id);
-    if (!node) return;
-    node.setPointerCapture?.(e.pointerId);
-    dragRef.current = { id: it.id, startX: e.clientX, startY: e.clientY, dx: 0, dy: 0 };
-    node.classList.add('dragging');
-    hudRef.current = { visible: true, x: e.clientX, y: e.clientY, text: 'Drag an item into a row' };
-    forceHud(x => x + 1);
+  const getClientPoint = useCallback((event) => {
+    if (!event) return null;
+    if (typeof event.clientX === 'number' && typeof event.clientY === 'number') {
+      return { x: event.clientX, y: event.clientY };
+    }
+    const touch = event.touches?.[0] ?? event.changedTouches?.[0];
+    if (touch) {
+      return { x: touch.clientX, y: touch.clientY };
+    }
+    return null;
   }, []);
 
-  const onPointerMoveItem = useCallback((e, it) => {
-    const d = dragRef.current; if (!d || d.id !== it.id) return;
-    d.dx = e.clientX - d.startX; d.dy = e.clientY - d.startY;
-    const node = itemNodesRef.current.get(it.id);
-    if (node) node.style.transform = `translate(${d.dx}px, ${d.dy}px)`;
+  const pointerFromState = useCallback((dragState, delta, activeRect) => {
+    if (!dragState) return null;
+    const baseX = typeof dragState.startX === 'number' ? dragState.startX : null;
+    const baseY = typeof dragState.startY === 'number' ? dragState.startY : null;
+    if (baseX != null && baseY != null) {
+      return { x: baseX + (delta?.x ?? 0), y: baseY + (delta?.y ?? 0) };
+    }
+    const rect = activeRect?.translated ?? activeRect?.initial;
+    if (!rect) return null;
+    return {
+      x: rect.left + rect.width / 2 + (delta?.x ?? 0),
+      y: rect.top + rect.height / 2 + (delta?.y ?? 0)
+    };
+  }, []);
 
-    const rowInfo = findRowUnderPointer(e.clientX, e.clientY);
+  const cleanupDrag = useCallback(() => {
+    activeDragRef.current = null;
+    setHoverRow(null);
+    hudRef.current = { visible: false, x: 0, y: 0, text: '' };
+    forceHud(x => x + 1);
+  }, [forceHud]);
+
+  const handleDragStart = useCallback((event) => {
+    const item = items.find(it => it.id === event.active.id);
+    if (!item) return;
+    const point = getClientPoint(event.activatorEvent);
+    const rect = event.active.rect.current?.translated ?? event.active.rect.current?.initial;
+    const startX = point?.x ?? (rect ? rect.left + rect.width / 2 : 0);
+    const startY = point?.y ?? (rect ? rect.top + rect.height / 2 : 0);
+    const dragState = { id: item.id, startX, startY, item };
+    activeDragRef.current = dragState;
+    setHoverRow(null);
+    hudRef.current = { visible: true, x: startX, y: startY, text: 'Drag an item into a row' };
+    forceHud(x => x + 1);
+  }, [getClientPoint, items]);
+
+  const handleDragMove = useCallback((event) => {
+    const dragState = activeDragRef.current;
+    if (!dragState) return;
+    const pointer = pointerFromState(dragState, event.delta, event.active.rect.current);
+    if (!pointer) return;
+    const rowInfo = findRowUnderPointer(pointer.x, pointer.y);
     let text = 'Drag an item into a row';
     let invalid = false;
-    if (rowInfo) {
-      const prop = proposePlacement(it, rowInfo, e.clientX, e.clientY);
-      const t = types.find(tt => tt.id === it.typeId);
+    const dragItem = dragState.item;
+    if (rowInfo && dragItem) {
+      const prop = proposePlacement(dragItem, rowInfo, pointer.x, pointer.y);
+      const t = types.find(tt => tt.id === dragItem.typeId);
       text = `Row ${rowInfo.index + 1} · x:${prop.x.toFixed(1)}cm z:${prop.z.toFixed(1)}cm ${prop.valid ? '✅ fits' : '❌ no fit'}\nRow depth:${rowInfo.row.depth}cm Item d:${t?.d ?? 0}cm`;
       invalid = !prop.valid;
       setHoverRow({ index: rowInfo.index, invalid });
     } else {
       setHoverRow(null);
     }
-    hudRef.current = { visible: true, x: e.clientX, y: e.clientY, text };
+    hudRef.current = { visible: true, x: pointer.x, y: pointer.y, text };
     forceHud(x => x + 1);
-  }, [findRowUnderPointer, proposePlacement, types]);
+  }, [findRowUnderPointer, forceHud, pointerFromState, proposePlacement, types]);
 
-  const onPointerUpItem = useCallback((e, it) => {
-    const d = dragRef.current; if (!d || d.id !== it.id) return;
-    const node = itemNodesRef.current.get(it.id);
-    if (node) {
-      node.releasePointerCapture?.(e.pointerId);
-      node.classList.remove('dragging');
-      node.style.transform = '';
+  const handleDragEnd = useCallback((event) => {
+    const dragState = activeDragRef.current;
+    const dragItem = items.find(it => it.id === event.active.id);
+    if (!dragState || !dragItem) {
+      cleanupDrag();
+      return;
     }
-    const rowInfo = findRowUnderPointer(e.clientX, e.clientY);
-    if (rowInfo) {
-      const prop = proposePlacement(it, rowInfo, e.clientX, e.clientY);
+    const pointer = pointerFromState(dragState, event.delta, event.active.rect.current);
+    let rowInfo = pointer ? findRowUnderPointer(pointer.x, pointer.y) : null;
+    const overId = event.over?.id;
+    if (!rowInfo && typeof overId === 'string' && overId.startsWith('row-')) {
+      const idx = Number(overId.slice(4));
+      const el = rowsRef.current.get(idx) || null;
+      if (el) {
+        rowInfo = { index: idx, el, rect: el.getBoundingClientRect(), row: shelf.rows[idx] };
+      }
+    }
+    const pointerForPlacement = pointer ?? (rowInfo ? {
+      x: rowInfo.rect.left + rowInfo.rect.width / 2,
+      y: rowInfo.rect.top + rowInfo.rect.height / 2
+    } : null);
+
+    if (rowInfo && pointerForPlacement) {
+      const prop = proposePlacement(dragItem, rowInfo, pointerForPlacement.x, pointerForPlacement.y);
       if (prop.valid) {
-        setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: prop.rowIndex, x: prop.x, z: prop.z } : p));
+        setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: prop.rowIndex, x: prop.x, z: prop.z } : p));
         setStatus('Edited');
         setTimeout(saveAll, 0);
-      } else {
-        setToast('❌ Doesn\'t fit there');
-        setTimeout(() => setToast(''), 1600);
+        cleanupDrag();
+        return;
       }
-    } else {
-      // Drop to pile
-      setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: null, x: 0, z: 0 } : p));
-      setTimeout(saveAll, 0);
+      setToast('❌ Doesn\'t fit there');
+      setTimeout(() => setToast(''), 1600);
+      cleanupDrag();
+      return;
     }
-    dragRef.current = null;
-    setHoverRow(null);
-    hudRef.current = { visible: false, x: 0, y: 0, text: '' };
-    forceHud(x => x + 1);
-  }, [findRowUnderPointer, proposePlacement, saveAll]);
+
+    setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: null, x: 0, z: 0 } : p));
+    setStatus('Edited');
+    setTimeout(saveAll, 0);
+    cleanupDrag();
+  }, [cleanupDrag, findRowUnderPointer, items, pointerFromState, proposePlacement, rowsRef, saveAll, shelf.rows]);
+
+  const handleDragCancel = useCallback(() => {
+    cleanupDrag();
+  }, [cleanupDrag]);
 
   const cssEscapeUrl = (u) => u.replace(/"/g, '\\"');
 
@@ -268,7 +387,14 @@ const App = () => {
   const heightPx = cm2px(totalShelfHeight);
 
   return (
-    <div className="shelf-sim" style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'radial-gradient(1200px 600px at 70% -10%, #1b2230, #0f1115 60%)', color: '#e7ecf3' }}>
+    <DndContext
+      sensors={sensors}
+      onDragStart={handleDragStart}
+      onDragMove={handleDragMove}
+      onDragEnd={handleDragEnd}
+      onDragCancel={handleDragCancel}
+    >
+      <div className="shelf-sim" style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'radial-gradient(1200px 600px at 70% -10%, #1b2230, #0f1115 60%)', color: '#e7ecf3' }}>
       <style>{`
         .shelf-sim * { box-sizing: border-box; }
         .shelf-sim header { display:flex; align-items:center; justify-content:space-between; padding:12px 16px; background: rgba(10,12,18,.7); backdrop-filter: blur(6px); border-bottom:1px solid #202739; position:sticky; top:0; z-index:50; }
@@ -574,42 +700,46 @@ const App = () => {
             <div className="shelf-wrap">
               <div className="shelf" style={{ width: `${widthPx}px`, height: `${heightPx}px`, position: 'relative' }}>
                 {shelf.rows.map((row, idx) => (
-                  <div
+                  <ShelfRow
                     key={idx}
-                    ref={el => rowsRef.current.set(idx, el)}
-                    className={`row ${hoverRow && hoverRow.index === idx ? 'highlight' : ''} ${hoverRow && hoverRow.index === idx && hoverRow.invalid ? 'invalid' : ''}`}
-                    style={{ height: `${cm2px(row.height)}px` }}
+                    idx={idx}
+                    row={row}
+                    rowsRef={rowsRef}
+                    cm2px={cm2px}
+                    shelfWidth={shelf.width}
+                    highlight={hoverRow && hoverRow.index === idx}
+                    invalid={hoverRow && hoverRow.index === idx && hoverRow.invalid}
                   >
-                    <div className="inner">
-                      <div className="backshade"></div>
-                      <div className="plane"></div>
-                      <div className="lip"></div>
-                      <div className="measure">{shelf.width}cm · {row.height}cm / {row.depth}cm</div>
-                    </div>
                     {items.filter(it => it.row === idx).map(it => {
                       const t = types.find(tt => tt.id === it.typeId);
                       if (!t) return null;
-                      const w = cm2px(t.w), h = cm2px(t.h);
+                      const w = cm2px(t.w);
+                      const h = cm2px(t.h);
                       const left = cm2px(it.x);
                       const top = cm2px(row.height) - h;
                       const brightness = 1 - 0.4 * clamp(it.z / Math.max(1, row.depth), 0, 1);
                       const zLayer = 10000 - Math.floor(it.z * 10);
                       return (
-                        <div
+                        <DraggableItem
                           key={it.id}
-                          ref={el => itemNodesRef.current.set(it.id, el)}
+                          id={it.id}
                           className="item"
-                          style={{ width: `${w}px`, height: `${h}px`, left: `${left}px`, top: `${top}px`, filter: `brightness(${brightness.toFixed(3)})`, zIndex: 100000 + idx * 10000 + zLayer }}
-                          onPointerDown={e => onPointerDownItem(e, it)}
-                          onPointerMove={e => onPointerMoveItem(e, it)}
-                          onPointerUp={e => onPointerUpItem(e, it)}
+                          style={{
+                            position: 'absolute',
+                            width: `${w}px`,
+                            height: `${h}px`,
+                            left: `${left}px`,
+                            top: `${top}px`,
+                            filter: `brightness(${brightness.toFixed(3)})`,
+                            zIndex: 100000 + idx * 10000 + zLayer
+                          }}
                         >
                           <div className="img" style={t.img ? { backgroundImage: `url('${cssEscapeUrl(t.img)}')` } : { background: t.color }} />
                           <div className="label">{t.name} — {t.w}×{t.h}×{t.d}cm</div>
-                        </div>
+                        </DraggableItem>
                       );
                     })}
-                  </div>
+                  </ShelfRow>
                 ))}
               </div>
             </div>
@@ -645,7 +775,7 @@ const App = () => {
               </button>
               <h3>Unshelved Pile</h3>
             </div>
-            <div className="pile">
+            <PileArea>
               {items.filter(it => it.row === null).length === 0 && (
                 <div className="ghost">No items in the pile.</div>
               )}
@@ -656,21 +786,18 @@ const App = () => {
                 const h = Math.max(36, Math.min(160, cm2px(t.h)));
                 return (
                   <div key={it.id} style={{ position: 'relative', height: `${h}px` }}>
-                    <div
-                      ref={el => itemNodesRef.current.set(it.id, el)}
+                    <DraggableItem
+                      id={it.id}
                       className="item"
                       style={{ position: 'absolute', left: 0, top: 0, width: `${w}px`, height: `${h}px`, zIndex: 1000000 }}
-                      onPointerDown={e => onPointerDownItem(e, it)}
-                      onPointerMove={e => onPointerMoveItem(e, it)}
-                      onPointerUp={e => onPointerUpItem(e, it)}
                     >
                       <div className="img" style={t.img ? { backgroundImage: `url('${cssEscapeUrl(t.img)}')` } : { background: t.color }} />
                       <div className="label">{t.name}</div>
-                    </div>
+                    </DraggableItem>
                   </div>
                 );
               })}
-            </div>
+            </PileArea>
             <div className="hint">Drop outside the shelf to return an item here.</div>
           </div>
           )}
@@ -681,7 +808,8 @@ const App = () => {
         <div className="drag-hud" style={{ left: `${hudRef.current.x}px`, top: `${hudRef.current.y}px` }}>{hudRef.current.text}</div>
       )}
       {!!toast && <div className="toast">{toast}</div>}
-    </div>
+      </div>
+    </DndContext>
   );
 };
 
