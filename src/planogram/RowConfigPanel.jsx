@@ -8,7 +8,7 @@ export default function RowConfigPanel({
   types,
   initialTypeId,
   initial,
-  shelfDims, // { width, height, depth }
+  shelfDims, // { width, height }
   pxPerCm,
   onApply,
   onCancel,
@@ -17,7 +17,6 @@ export default function RowConfigPanel({
   // Raw input strings to avoid cursor jumps
   const [facingStr, setFacingStr] = useState(String(initial?.facing ?? 1));
   const [gapStr, setGapStr] = useState(String(initial?.gapPx ?? 0));
-  const [capStr, setCapStr] = useState(String(initial?.capacity ?? 1));
   const [stackStr, setStackStr] = useState(String(initial?.stack ?? 1));
   useEffect(() => setTypeId(initialTypeId || (types[0]?.id ?? null)), [initialTypeId, types]);
   const openedOnceRef = useRef(false);
@@ -25,7 +24,6 @@ export default function RowConfigPanel({
     if (open && !openedOnceRef.current) {
       setFacingStr(String(initial?.facing ?? 1));
       setGapStr(String(initial?.gapPx ?? 0));
-      setCapStr(String(initial?.capacity ?? 1));
       setStackStr(String(initial?.stack ?? 1));
       openedOnceRef.current = true;
     }
@@ -35,31 +33,29 @@ export default function RowConfigPanel({
   const product = useMemo(() => {
     const t = types.find(tt => tt.id === typeId) || null;
     if (!t) return null;
-    return { w: t.w, h: t.h, d: t.d, color: t.color, img: t.img, name: t.name };
+    return { w: t.w, h: t.h, color: t.color, img: t.img, name: t.name };
   }, [types, typeId]);
 
   const toInt = (s, fallback) => { const n = parseInt(s, 10); return Number.isFinite(n) ? n : fallback; };
   const draft = useMemo(() => sanitizeConfig({
     facing: toInt(facingStr, 1),
     gapPx: Math.max(0, toInt(gapStr, 0)),
-    capacity: toInt(capStr, 1),
     stack: toInt(stackStr, 1),
-  }), [facingStr, gapStr, capStr, stackStr]);
+  }), [facingStr, gapStr, stackStr]);
   const debounced = useDebounced({ draft, product }, 200);
   const m = useMemo(() => {
-    if (!product) return { totalUnits: 0, usedWcm: 0, usedHcm: 0, usedDcm: 0, validW: false, validH: false, validD: false };
+    if (!product) return { totalUnits: 0, usedWcm: 0, usedHcm: 0, validW: false, validH: false };
     return computeMetrics(debounced.draft, product, shelfDims, pxPerCm);
   }, [debounced, product, shelfDims, pxPerCm]);
 
   const idType = useId();
   const idFacing = useId();
   const idGap = useId();
-  const idCap = useId();
   const idStack = useId();
 
   if (!open) return null;
 
-  const canApply = product && m.validW && m.validH && m.validD;
+  const canApply = product && m.validW && m.validH;
 
   return (
     <div role="dialog" aria-modal="true" aria-label="Configure row placement" style={styles.container}>
@@ -78,7 +74,7 @@ export default function RowConfigPanel({
           <label htmlFor={idType}>Product</label>
           <select id={idType} value={typeId || ''} onChange={(e) => setTypeId(e.target.value)}>
             {types.map(t => (
-              <option key={t.id} value={t.id}>{t.name} ({t.w}×{t.h}×{t.d}cm)</option>
+              <option key={t.id} value={t.id}>{t.name} ({t.w}×{t.h}cm)</option>
             ))}
           </select>
         </div>
@@ -108,20 +104,6 @@ export default function RowConfigPanel({
 
       <div style={styles.section}>
         <div style={styles.row}>
-          <label htmlFor={idCap}>Capacity (depth)</label>
-          <input id={idCap} type="number" min={1} inputMode="numeric" value={capStr}
-            onChange={(e) => setCapStr(e.target.value)}
-            aria-invalid={!m.validD}
-            aria-describedby={!m.validD ? `${idCap}-err` : undefined}
-          />
-        </div>
-        {!m.validD && (
-          <div id={`${idCap}-err`} style={styles.error}>Depth exceeded: Used {m.usedDcm.toFixed(1)}cm vs Shelf {shelfDims.depth}cm</div>
-        )}
-      </div>
-
-      <div style={styles.section}>
-        <div style={styles.row}>
           <label htmlFor={idStack}>Stack (height)</label>
           <input id={idStack} type="number" min={1} inputMode="numeric" value={stackStr}
             onChange={(e) => setStackStr(e.target.value)}
@@ -138,8 +120,8 @@ export default function RowConfigPanel({
         <div style={styles.section}>
           <div style={styles.badges}>
             <span style={styles.badge}>Total Units: <b>{m.totalUnits}</b></span>
-            <span style={styles.badge}>Used W/H/D: {m.usedWcm.toFixed(1)}/{m.usedHcm.toFixed(1)}/{m.usedDcm.toFixed(1)}cm</span>
-            <span style={styles.badge}>Shelf W/H/D: {shelfDims.width}/{shelfDims.height}/{shelfDims.depth}cm</span>
+            <span style={styles.badge}>Used W/H: {m.usedWcm.toFixed(1)}/{m.usedHcm.toFixed(1)}cm</span>
+            <span style={styles.badge}>Shelf W/H: {shelfDims.width}/{shelfDims.height}cm</span>
           </div>
           <DimensionPreview ariaLabel="Shelf arrangement preview" cfg={draft} product={product} shelf={shelfDims} pxPerCm={pxPerCm} />
         </div>

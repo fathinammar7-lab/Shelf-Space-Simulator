@@ -9,7 +9,6 @@ export default function ConfigPanel({ open, initial, product, types, selectedTyp
   // Raw string inputs to avoid fighting while typing
   const [facingStr, setFacingStr] = useState(String(initial?.facing ?? 1));
   const [gapStr, setGapStr] = useState(String(initial?.gapPx ?? 0));
-  const [capStr, setCapStr] = useState(String(initial?.capacity ?? 1));
   const [stackStr, setStackStr] = useState(String(initial?.stack ?? 1));
   const [typeId, setTypeId] = useState(selectedTypeId || (types && types[0] ? types[0].id : null));
   // Queue of previously configured products to keep them in preview
@@ -21,7 +20,6 @@ export default function ConfigPanel({ open, initial, product, types, selectedTyp
     if (open && !openedOnceRef.current) {
       setFacingStr(String(initial?.facing ?? 1));
       setGapStr(String(initial?.gapPx ?? 0));
-      setCapStr(String(initial?.capacity ?? 1));
       setStackStr(String(initial?.stack ?? 1));
       openedOnceRef.current = true;
     }
@@ -37,26 +35,24 @@ export default function ConfigPanel({ open, initial, product, types, selectedTyp
   const draftNumeric = useMemo(() => sanitizeConfig({
     facing: toInt(facingStr, 1),
     gapPx: Math.max(0, toInt(gapStr, 0)),
-    capacity: toInt(capStr, 1),
     stack: toInt(stackStr, 1),
-  }), [facingStr, gapStr, capStr, stackStr]);
+  }), [facingStr, gapStr, stackStr]);
 
   // Determine which product dims to preview: from `types` (if provided) or the `product` prop
   const currentProduct = useMemo(() => {
     if (Array.isArray(types) && types.length) {
       const t = types.find(tt => tt.id === typeId) || types[0];
-      return t ? { w: t.w, h: t.h, d: t.d, color: t.color, img: t.img, name: t.name } : product;
+      return t ? { w: t.w, h: t.h, color: t.color, img: t.img, name: t.name } : product;
     }
     return product;
   }, [types, typeId, product]);
 
   const debounced = useDebounced(draftNumeric, 200);
   const m = useMemo(() => computeMetrics(debounced, currentProduct, shelf, pxPerCm), [debounced, currentProduct, shelf, pxPerCm]);
-  const canApply = m.validW && m.validH && m.validD;
+  const canApply = m.validW && m.validH;
 
   const idFacing = useId();
   const idGap = useId();
-  const idCap = useId();
   const idStack = useId();
 
   if (!open) return null;
@@ -92,7 +88,7 @@ export default function ConfigPanel({ open, initial, product, types, selectedTyp
               }}
             >
               {types.map(t => (
-                <option key={t.id} value={t.id}>{t.name} ({t.w}×{t.h}×{t.d}cm)</option>
+                <option key={t.id} value={t.id}>{t.name} ({t.w}×{t.h}cm)</option>
               ))}
             </select>
           </div>
@@ -102,7 +98,7 @@ export default function ConfigPanel({ open, initial, product, types, selectedTyp
                 const t = types.find(tt => tt.id === q.typeId);
                 return (
                   <span key={idx} style={{ background: '#0b0f17', border: '1px solid #22304a', borderRadius: 8, padding: '4px 6px', fontSize: 11 }}>
-                    {(t?.name || 'Product')} · {q.cfg.facing}×{q.cfg.capacity}×{q.cfg.stack}
+                    {(t?.name || 'Product')} · {q.cfg.facing}×{q.cfg.stack}
                     <button aria-label="Remove" onClick={() => setQueued(qq => qq.filter((_,i)=>i!==idx))} style={{ marginLeft: 6, border: 'none', background: 'transparent', color: '#9aacbf', cursor: 'pointer' }}>✕</button>
                   </span>
                 );
@@ -142,20 +138,6 @@ export default function ConfigPanel({ open, initial, product, types, selectedTyp
 
       <div style={panelStyles.section}>
         <div style={panelStyles.row}>
-          <label htmlFor={idCap}>Capacity (depth)</label>
-          <input id={idCap} type="number" min={1} inputMode="numeric" value={capStr}
-            onChange={(e) => setCapStr(e.target.value)}
-            aria-invalid={!m.validD}
-            aria-describedby={!m.validD ? `${idCap}-err` : undefined}
-          />
-        </div>
-        {!m.validD && (
-          <div id={`${idCap}-err`} style={panelStyles.error}>Depth exceeded: Used {m.usedDcm.toFixed(1)}cm vs Shelf {shelf.depth}cm</div>
-        )}
-      </div>
-
-      <div style={panelStyles.section}>
-        <div style={panelStyles.row}>
           <label htmlFor={idStack}>Stack (height)</label>
           <input id={idStack} type="number" min={1} inputMode="numeric" value={stackStr}
             onChange={(e) => setStackStr(e.target.value)}
@@ -171,13 +153,13 @@ export default function ConfigPanel({ open, initial, product, types, selectedTyp
       <div style={panelStyles.section}>
         <div style={panelStyles.badges}>
           <span style={panelStyles.badge}>Total Units: <b>{m.totalUnits}</b></span>
-          <span style={panelStyles.badge}>Used W/H/D: {m.usedWcm.toFixed(1)}/{m.usedHcm.toFixed(1)}/{m.usedDcm.toFixed(1)}cm</span>
-          <span style={panelStyles.badge}>Shelf W/H/D: {shelf.width}/{shelf.height}/{shelf.depth}cm</span>
+          <span style={panelStyles.badge}>Used W/H: {m.usedWcm.toFixed(1)}/{m.usedHcm.toFixed(1)}cm</span>
+          <span style={panelStyles.badge}>Shelf W/H: {shelf.width}/{shelf.height}cm</span>
         </div>
         {/* Render preview for queued items first, then current selection */}
         {queued.map((q, idx) => {
           const t = Array.isArray(types) ? types.find(tt => tt.id === q.typeId) : null;
-          const prod = t ? { w: t.w, h: t.h, d: t.d, color: t.color, img: t.img, name: t.name } : currentProduct;
+          const prod = t ? { w: t.w, h: t.h, color: t.color, img: t.img, name: t.name } : currentProduct;
           return (
             <div key={`queued-${idx}`} style={{ marginBottom: 8 }}>
               <DimensionPreview ariaLabel={`Queued preview ${idx+1}`} cfg={q.cfg} product={prod} shelf={shelf} pxPerCm={pxPerCm} />

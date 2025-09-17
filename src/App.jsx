@@ -11,15 +11,44 @@ const LS_KEYS = {
 const defaultShelf = {
   width: 200,
   rows: [
-    { height: 40, depth: 50 },
-    { height: 40, depth: 50 },
-    { height: 50, depth: 50 },
-    { height: 50, depth: 50 },
+    { height: 40 },
+    { height: 40 },
+    { height: 50 },
+    { height: 50 },
   ]
 };
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const EPS = 1e-6;
+
+const normalizeRow = (row) => ({ height: Number(row?.height) || 40 });
+const normalizeShelf = (raw) => {
+  if (!raw || typeof raw !== 'object') return defaultShelf;
+  const width = Number(raw.width) || defaultShelf.width;
+  const rows = Array.isArray(raw.rows) && raw.rows.length
+    ? raw.rows.map(normalizeRow)
+    : defaultShelf.rows.map(normalizeRow);
+  return { width, rows };
+};
+
+const normalizeItem = (item) => {
+  if (!item || typeof item !== 'object') return null;
+  const { z, ...rest } = item;
+  return { ...rest, s: Number(rest.s || 0) };
+};
+
+const normalizeType = (type) => {
+  if (!type || typeof type !== 'object') return null;
+  const { d, ...rest } = type;
+  return {
+    ...rest,
+    w: Number(type.w) || 10,
+    h: Number(type.h) || 10,
+  };
+};
+
+const segmentsOverlap = (a1, a2, b1, b2) => a1 < b2 - EPS && a2 > b1 + EPS;
 
 const App = () => {
   const [scale, setScale] = useState(4);
@@ -35,7 +64,6 @@ const App = () => {
   const [rightCollapsed, setRightCollapsed] = useState(false);
   // Local input states to avoid fighting while typing
   const [widthInput, setWidthInput] = useState('200');
-  const [depthInput, setDepthInput] = useState('50');
   const [rowCountInput, setRowCountInput] = useState('4');
   const hudRef = useRef({ visible: false, x: 0, y: 0, text: '' });
   const [, forceHud] = useState(0);
@@ -60,8 +88,8 @@ const App = () => {
   // Effective dimensions of an item considering rotation
   const getDims = useCallback((item) => {
     const t = types.find(tt => tt.id === item.typeId);
-    if (!t) return { w: 0, h: 0, d: 0 };
-    return item?.rot ? { w: t.h, h: t.w, d: t.d } : { w: t.w, h: t.h, d: t.d };
+    if (!t) return { w: 0, h: 0 };
+    return item?.rot ? { w: t.h, h: t.w } : { w: t.w, h: t.h };
   }, [types]);
 
   // Load state from localStorage
@@ -70,9 +98,12 @@ const App = () => {
       const cfg = JSON.parse(localStorage.getItem(LS_KEYS.CONFIG) || 'null');
       const tps = JSON.parse(localStorage.getItem(LS_KEYS.TYPES) || 'null');
       const its = JSON.parse(localStorage.getItem(LS_KEYS.ITEMS) || 'null');
-      if (cfg) { setScale(cfg.scale ?? 4); setShelf(cfg.shelf ?? defaultShelf); }
-      if (tps) setTypes(tps);
-      if (its) setItems(its);
+      if (cfg) {
+        setScale(cfg.scale ?? 4);
+        setShelf(normalizeShelf(cfg.shelf ?? defaultShelf));
+      }
+      if (tps) setTypes(tps.map(normalizeType).filter(Boolean));
+      if (its) setItems(its.map(normalizeItem).filter(Boolean));
     } catch (e) { /* noop */ }
   }, []);
 
@@ -80,11 +111,6 @@ const App = () => {
   useEffect(() => {
     setWidthInput(String(shelf.width));
     setRowCountInput(String(shelf.rows.length));
-    // prefer majority depth of existing rows
-    const md = shelf.rows.length ? Math.round(
-      shelf.rows.reduce((a, r) => a + r.depth, 0) / shelf.rows.length
-    ) : 50;
-    setDepthInput(String(md));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -103,155 +129,96 @@ const App = () => {
     setTimeout(() => setToast(''), 1600);
   }, [scale, shelf, types, items]);
 
-  const majorityDepth = useCallback(() => {
-    if (!shelf.rows.length) return 50;
-    const map = new Map();
-    shelf.rows.forEach(r => map.set(r.depth, (map.get(r.depth) || 0) + 1));
-    let best = shelf.rows[0].depth, bestN = 0;
-    for (const [k, v] of map) if (v > bestN) { best = k; bestN = v; }
-    return best;
-  }, [shelf.rows]);
-
-  // Sync depth and row count inputs when rows change
+  // Sync row count input when rows change
   useEffect(() => {
     setRowCountInput(String(shelf.rows.length));
-    setDepthInput(String(majorityDepth()));
-  }, [shelf.rows, majorityDepth]);
+  }, [shelf.rows]);
 
   const totalShelfHeight = useMemo(() => shelf.rows.reduce((a, r) => a + r.height, 0), [shelf.rows]);
 
-  const rectOverlap = (a, b) => a.x1 < b.x2 && a.x2 > b.x1 && a.z1 < b.z2 && a.z2 > b.z1;
-
-  const fitsInRow = useCallback((item, rowIndex, x, z) => {
+  const fitsInRow = useCallback((item, rowIndex, x, stackOverride = null, excludeId) => {
     const t = types.find(tt => tt.id === item.typeId); if (!t) return false;
     const row = shelf.rows[rowIndex]; if (!row) return false;
     const dms = getDims(item);
-    if (dms.h > row.height) return false;
-    if (dms.w > shelf.width) return false;
-    if (dms.d > row.depth) return false;
-    if (x < 0 || z < 0) return false;
-    if (x + dms.w > shelf.width) return false;
-    if (z + dms.d > row.depth) return false;
-    const target = { x1: x, x2: x + dms.w, z1: z, z2: z + dms.d };
-    const groupId = item.group || null;
+    if (dms.h <= 0 || dms.w <= 0) return false;
+
+    const stackIndex = stackOverride != null ? stackOverride : Number(item?.s || 0);
+    if (Number.isNaN(stackIndex) || stackIndex < 0) return false;
+
+    const maxLayers = Math.floor((row.height + EPS) / (dms.h || 1));
+    if (!maxLayers || stackIndex >= maxLayers) return false;
+
+    if (dms.h > row.height + EPS) return false;
+    if (dms.w > shelf.width + EPS) return false;
+    if (x < -EPS || x + dms.w > shelf.width + EPS) return false;
+
+    const groupId = item?.group ?? null;
+    const exclude = excludeId ?? item?.id ?? null;
+
     for (const other of items) {
-      if (other.id === item.id) continue; if (other.row !== rowIndex) continue;
+      if (!other) continue;
+      if (exclude && other.id === exclude) continue;
+      if (other.row !== rowIndex) continue;
       const od = getDims(other);
-      const r = { x1: other.x, x2: other.x + od.w, z1: other.z, z2: other.z + od.d };
-      if (rectOverlap(target, r)) {
-        // Allow vertical stacking if same group and exact same cell (x,z),
-        // as long as total stacked height fits within the row height.
-        if (groupId && other.group === groupId) {
-          const eps = 1e-6;
-          const sameCell = Math.abs(other.x - x) < eps && Math.abs(other.z - z) < eps && Math.abs(od.w - dms.w) < eps && Math.abs(od.d - dms.d) < eps;
-          if (sameCell) {
-            const maxLayers = Math.floor((row.height + 1e-6) / dms.h);
-            // count existing layers at this cell (exclude the candidate item itself)
-            let layers = 0;
-            for (const it of items) {
-              if (it.id === item.id) continue;
-              if (it.row !== rowIndex) continue;
-              if (it.group !== groupId) continue;
-              const dt = getDims(it);
-              if (Math.abs(it.x - x) < eps && Math.abs(it.z - z) < eps && Math.abs(dt.w - dms.w) < eps && Math.abs(dt.d - dms.d) < eps) {
-                layers++;
-              }
-            }
-            if (layers + 1 <= maxLayers) continue; // stacking allowed here
-          }
-        }
-        return false;
-      }
+      if (!segmentsOverlap(x, x + dms.w, other.x, other.x + od.w)) continue;
+
+      const sameSlot = groupId && other.group === groupId && Math.abs(other.x - x) < EPS && Math.abs(od.w - dms.w) < EPS;
+      if (!sameSlot) return false;
+
+      const otherStack = Number(other.s || 0);
+      if (otherStack === stackIndex) return false;
     }
+
     return true;
   }, [getDims, items, shelf.rows, shelf.width, types]);
 
-  // Compute the nearest available depth (z) position for an item at x-range without overlapping others
-  const findAvailableZ = useCallback((rowIndex, x, wCm, dCm, excludeId) => {
-    const row = shelf.rows[rowIndex]; if (!row) return null;
-    const x1 = x, x2 = x + wCm;
-    // Collect occupied depth segments for items that overlap in x-range
-    const occ = [];
-    for (const it of items) {
-      if (excludeId && it.id === excludeId) continue;
-      if (it.row !== rowIndex) continue;
-      const d = getDims(it);
-      const ox1 = it.x, ox2 = it.x + d.w;
-      const overlapX = !(x2 <= ox1 || x1 >= ox2);
-      if (!overlapX) continue;
-      occ.push([it.z, it.z + d.d]);
-    }
-    // Normalize and sort by start
-    occ.sort((a, b) => a[0] - b[0]);
-    // Greedy scan to find first gap that fits dCm within [0, row.depth]
-    let z = 0;
-    for (const [s, e] of occ) {
-      if (z + dCm <= s) break; // fits before this segment
-      z = Math.max(z, e);
-      if (z > row.depth) return null;
-    }
-    if (z + dCm <= row.depth) return z;
-    return null;
-  }, [getDims, items, shelf.rows]);
 
-  const proposePlacement = useCallback((item, rowInfo, clientX, clientY) => {
-    const t = types.find(tt => tt.id === item.typeId); if (!t) return { valid: false, rowIndex: rowInfo.index, x: 0, z: 0 };
-    const { rect, index } = rowInfo;
-    const localXpx = clamp(clientX - rect.left, 0, rect.width);
+  const proposePlacement = useCallback((item, rowInfo, clientX) => {
+    const t = types.find(tt => tt.id === item.typeId);
+    if (!t) return { valid: false, rowIndex: rowInfo.index, x: 0, stackIndex: 0 };
+
+    const { rect, index, row } = rowInfo;
     const dms = getDims(item);
-    // Center under cursor horizontally and clamp within shelf width
-    let x = px2cm(localXpx) - dms.w / 2; x = clamp(x, 0, shelf.width - dms.w);
+    const localXpx = clamp(clientX - rect.left, 0, rect.width);
+    let x = px2cm(localXpx) - dms.w / 2;
+    x = clamp(x, 0, Math.max(0, shelf.width - dms.w));
 
-    // If item has a group, try to snap onto an existing group's cell to allow stacking
-    let z = null;
-    const eps = 1e-6;
+    const maxLayers = Math.max(1, Math.floor((row.height + EPS) / (dms.h || 1)));
+    let stackIndex = clamp(Math.floor(Number(item?.s || 0) || 0), 0, maxLayers - 1);
+
     const groupId = item.group || null;
     if (groupId) {
-      // Find any existing cell for this group with matching dims, closest in x
       let best = null;
       for (const it of items) {
         if (it.row !== index) continue;
         if (it.group !== groupId) continue;
         const dt = getDims(it);
-        if (Math.abs(dt.w - dms.w) > eps || Math.abs(dt.d - dms.d) > eps) continue;
-        // Consider this cell at (it.x, it.z)
+        if (Math.abs(dt.w - dms.w) > EPS) continue;
         const dx = Math.abs(it.x - x);
-        if (!best || dx < best.dx) best = { x: it.x, z: it.z, dx };
+        if (!best || dx < best.dx) best = { x: it.x, dx };
       }
       if (best) {
-        // Count existing layers at this cell
-        let layers = 0;
+        x = best.x;
+        const usedStacks = new Set();
         for (const it of items) {
           if (it.row !== index) continue;
           if (it.group !== groupId) continue;
           const dt = getDims(it);
-          if (Math.abs(it.x - best.x) < eps && Math.abs(it.z - best.z) < eps && Math.abs(dt.w - dms.w) < eps && Math.abs(dt.d - dms.d) < eps) {
-            layers++;
-          }
+          if (Math.abs(dt.w - dms.w) > EPS) continue;
+          if (Math.abs(it.x - x) > EPS) continue;
+          usedStacks.add(Number(it.s || 0));
         }
-        const maxLayers = Math.floor((rowInfo.row.height + 1e-6) / dms.h);
-        if (layers < maxLayers) {
-          // Snap x to the group's cell x, keep z the same to stack
-          x = best.x;
-          z = best.z;
+        if (usedStacks.has(stackIndex)) {
+          let candidate = 0;
+          while (candidate < maxLayers && usedStacks.has(candidate)) candidate++;
+          if (candidate < maxLayers) stackIndex = candidate;
         }
       }
     }
 
-    // Choose a depth that respects existing items at this x-range if not stacking onto same cell
-    if (z == null) {
-      z = findAvailableZ(index, x, dms.w, dms.d, item.id);
-    }
-    if (z == null) {
-      // Fallback to pointer-derived depth within limits
-      const localYpx = clamp(clientY - rect.top, 0, rect.height);
-      const fromBottom = rect.height - localYpx; // px from front edge
-      z = clamp(px2cm(fromBottom) - dms.d / 2, 0, rowInfo.row.depth - dms.d);
-    }
-
-    const valid = fitsInRow(item, index, x, z);
-    return { valid, rowIndex: index, x, z };
-  }, [findAvailableZ, fitsInRow, getDims, px2cm, shelf.width, types]);
+    const valid = fitsInRow(item, index, x, stackIndex, item.id);
+    return { valid, rowIndex: index, x, stackIndex };
+  }, [fitsInRow, getDims, items, px2cm, shelf.width, types]);
 
   const findRowUnderPointer = useCallback((clientX, clientY) => {
     for (const [index, el] of rowsRef.current.entries()) {
@@ -264,12 +231,42 @@ const App = () => {
     return null;
   }, [shelf.rows]);
 
+  const findFirstFreeX = useCallback((rowIndex, blockWidth, excludeGroupId = null) => {
+    const row = shelf.rows[rowIndex];
+    if (!row) return null;
+    if (blockWidth > shelf.width + EPS) return null;
+
+    const intervals = [];
+    for (const other of items) {
+      if (other.row !== rowIndex) continue;
+      const token = other.group || other.id;
+      if (excludeGroupId && token === excludeGroupId) continue;
+      const od = getDims(other);
+      intervals.push({ start: other.x, end: other.x + od.w });
+    }
+
+    intervals.sort((a, b) => a.start - b.start);
+    let cursor = 0;
+    for (const seg of intervals) {
+      if (seg.start - cursor >= blockWidth - EPS) {
+        return clamp(cursor, 0, Math.max(0, shelf.width - blockWidth));
+      }
+      cursor = Math.max(cursor, seg.end);
+    }
+
+    if (shelf.width - cursor >= blockWidth - EPS) {
+      return clamp(cursor, 0, Math.max(0, shelf.width - blockWidth));
+    }
+
+    return null;
+  }, [getDims, items, shelf.rows, shelf.width]);
+
   const validateAllItems = useCallback(() => {
     setItems(prev => {
       let removed = 0;
       const next = prev.filter(it => {
         if (it.row === null) return true;
-        const ok = fitsInRow(it, it.row, it.x, it.z);
+        const ok = fitsInRow(it, it.row, it.x);
         if (!ok) removed++;
         return ok;
       });
@@ -302,9 +299,11 @@ const App = () => {
     let text = 'Drag an item into a row';
     let invalid = false;
     if (rowInfo) {
-      const prop = proposePlacement(it, rowInfo, e.clientX, e.clientY);
+      const prop = proposePlacement(it, rowInfo, e.clientX);
       const dms = getDims(it);
-      text = `Row ${rowInfo.index + 1} · x:${prop.x.toFixed(1)}cm z:${prop.z.toFixed(1)}cm ${prop.valid ? '✅ fits' : '❌ no fit'}\nRow depth:${rowInfo.row.depth}cm Item d:${dms.d}cm`;
+      const maxLayers = Math.max(1, Math.floor((rowInfo.row.height + EPS) / (dms.h || 1)));
+      const stackLabel = `${Math.min(maxLayers, prop.stackIndex + 1)}/${maxLayers}`;
+      text = `Row ${rowInfo.index + 1} · x:${prop.x.toFixed(1)}cm stack:${stackLabel} ${prop.valid ? '✅ fits' : '❌ no fit'}\nRow height:${rowInfo.row.height}cm Item h:${dms.h}cm`;
       invalid = !prop.valid;
       setHoverRow({ index: rowInfo.index, invalid });
     } else {
@@ -324,9 +323,9 @@ const App = () => {
     }
     const rowInfo = findRowUnderPointer(e.clientX, e.clientY);
     if (rowInfo) {
-      const prop = proposePlacement(it, rowInfo, e.clientX, e.clientY);
+      const prop = proposePlacement(it, rowInfo, e.clientX);
       if (prop.valid) {
-        setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: prop.rowIndex, x: prop.x, z: prop.z } : p));
+        setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: prop.rowIndex, x: prop.x, s: prop.stackIndex } : p));
         setStatus('Edited');
         setTimeout(saveAll, 0);
       } else {
@@ -335,7 +334,7 @@ const App = () => {
       }
     } else {
       // Drop to pile
-      setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: null, x: 0, z: 0 } : p));
+      setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: null, x: 0, s: 0 } : p));
       setTimeout(saveAll, 0);
     }
     dragRef.current = null;
@@ -357,21 +356,26 @@ const App = () => {
     }
     const rotated = { ...cur, rot: nextRot };
     const dms = getDims(rotated);
-    let x = clamp(rotated.x, 0, shelf.width - dms.w);
-    let z = rotated.z;
-    if (!fitsInRow(rotated, rotated.row, x, z)) {
-      const bestZ = findAvailableZ(rotated.row, x, dms.w, dms.d, rotated.id);
-      if (bestZ == null || !fitsInRow(rotated, rotated.row, x, bestZ)) {
+    let x = clamp(rotated.x, 0, Math.max(0, shelf.width - dms.w));
+    let stackIndex = Number(rotated.s || 0);
+    if (!fitsInRow(rotated, rotated.row, x, stackIndex, rotated.id)) {
+      const row = shelf.rows[rotated.row];
+      const maxLayers = row ? Math.max(1, Math.floor((row.height + EPS) / (dms.h || 1))) : 1;
+      let found = null;
+      for (let s = 0; s < maxLayers; s++) {
+        if (fitsInRow(rotated, rotated.row, x, s, rotated.id)) { found = s; break; }
+      }
+      if (found == null) {
         setToast("❌ Doesn't fit after rotation");
         setTimeout(() => setToast(''), 1600);
         return;
       }
-      z = bestZ;
+      stackIndex = found;
     }
-    setItems(prev => prev.map(p => p.id === it.id ? { ...p, rot: nextRot, x, z } : p));
+    setItems(prev => prev.map(p => p.id === it.id ? { ...p, rot: nextRot, x, s: stackIndex } : p));
     setStatus('Edited');
     setTimeout(saveAll, 0);
-  }, [findAvailableZ, fitsInRow, getDims, items, saveAll, shelf.width]);
+  }, [fitsInRow, getDims, items, saveAll, shelf.rows, shelf.width]);
 
   // dnd-kit drag handlers
   const onDragStart = useCallback((event) => {
@@ -396,9 +400,11 @@ const App = () => {
       if (el) {
         const rect = el.getBoundingClientRect();
         const rowInfo = { index, el, rect, row: shelf.rows[index] };
-        const prop = proposePlacement(it, rowInfo, clientPos.x, clientPos.y);
+        const prop = proposePlacement(it, rowInfo, clientPos.x);
         const dms = getDims(it);
-        text = `Row ${index + 1} · x:${prop.x.toFixed(1)}cm z:${prop.z.toFixed(1)}cm ${prop.valid ? '✅ fits' : '❌ no fit'}\nRow depth:${rowInfo.row.depth}cm Item d:${dms.d}cm`;
+        const maxLayers = Math.max(1, Math.floor((rowInfo.row.height + EPS) / (dms.h || 1)));
+        const stackLabel = `${Math.min(maxLayers, prop.stackIndex + 1)}/${maxLayers}`;
+        text = `Row ${index + 1} · x:${prop.x.toFixed(1)}cm stack:${stackLabel} ${prop.valid ? '✅ fits' : '❌ no fit'}\nRow height:${rowInfo.row.height}cm Item h:${dms.h}cm`;
         invalid = !prop.valid;
         setHoverRow({ index, invalid });
       }
@@ -418,9 +424,9 @@ const App = () => {
       if (el) {
         const rect = el.getBoundingClientRect();
         const rowInfo = { index, el, rect, row: shelf.rows[index] };
-        const prop = proposePlacement(it, rowInfo, clientPos.x, clientPos.y);
+        const prop = proposePlacement(it, rowInfo, clientPos.x);
         if (prop.valid) {
-          setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: prop.rowIndex, x: prop.x, z: prop.z } : p));
+          setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: prop.rowIndex, x: prop.x, s: prop.stackIndex } : p));
           setStatus('Edited');
           setTimeout(saveAll, 0);
         } else {
@@ -430,7 +436,7 @@ const App = () => {
       }
     } else if (it) {
       // Drop to pile
-      setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: null, x: 0, z: 0 } : p));
+      setItems(prev => prev.map(p => p.id === it.id ? { ...p, row: null, x: 0, s: 0 } : p));
       setTimeout(saveAll, 0);
     }
     setActiveId(null);
@@ -447,25 +453,22 @@ const App = () => {
 
   const selectedItem = useMemo(() => items.find(i => i.id === selectedId) || null, [items, selectedId]);
   const selectedDims = useMemo(() => selectedItem ? getDims(selectedItem) : null, [selectedItem, getDims]);
-  const selectedShelfDims = useMemo(() => {
-    if (!selectedItem) return null;
-    const row = selectedItem.row != null ? shelf.rows[selectedItem.row] : shelf.rows[0];
-    if (!row) return null;
-    return { width: shelf.width, height: row.height, depth: row.depth };
-  }, [selectedItem, shelf.rows, shelf.width]);
-
   // Arrange-and-place helper: duplicates items per config and places as a block
   const arrangeAndPlace = useCallback((baseItem, cfg) => {
     const d = getDims(baseItem);
     const gapCm = (cfg.gapPx || 0) / Math.max(0.0001, scale);
     const usedW = cfg.facing * d.w + (cfg.facing - 1) * gapCm;
-    const usedD = cfg.capacity * d.d;
     const usedH = cfg.stack * d.h;
 
-    // Candidate rows that can fit the whole arrangement
+    if (usedW > shelf.width + EPS) {
+      setToast('Configuration exceeds shelf width');
+      setTimeout(() => setToast(''), 1600);
+      return false;
+    }
+
     const candidates = shelf.rows
       .map((r, idx) => ({ r, idx }))
-      .filter(({ r }) => usedH <= r.height + 1e-6 && usedD <= r.depth + 1e-6 && usedW <= shelf.width + 1e-6)
+      .filter(({ r }) => usedH <= r.height + EPS)
       .map(x => x.idx);
     if (!candidates.length) {
       setToast('No shelf row fits this configuration');
@@ -473,91 +476,79 @@ const App = () => {
       return false;
     }
 
-    // Prefer current row if set
+    const groupId = baseItem.group || baseItem.id;
     const ordered = baseItem.row != null && candidates.includes(baseItem.row)
       ? [baseItem.row, ...candidates.filter(i => i !== baseItem.row)] : candidates;
 
-    let placed = null;
+    let placement = null;
     for (const rowIndex of ordered) {
-      // Scan x positions
-      const maxX = Math.max(0, shelf.width - usedW);
-      for (let x0 = 0; x0 <= maxX + 1e-6; x0 += 1) {
-        // Use arrangement block to find a free depth slot
-        const z0 = findAvailableZ(rowIndex, x0, usedW, usedD, null);
-        if (z0 == null) continue;
-        // Found anchor top-left (x0, z0)
-        placed = { rowIndex, x0, z0 };
+      const x0 = findFirstFreeX(rowIndex, usedW, groupId);
+      if (x0 != null) {
+        placement = { rowIndex, x0 };
         break;
       }
-      if (placed) break;
     }
 
-    if (!placed) {
+    if (!placement) {
       setToast('No free space found for this configuration');
       setTimeout(() => setToast(''), 1600);
       return false;
     }
 
-    const { rowIndex, x0, z0 } = placed;
+    const { rowIndex, x0 } = placement;
     const clones = [];
-    for (let c = 0; c < cfg.capacity; c++) {
-      for (let f = 0; f < cfg.facing; f++) {
-        for (let s = 0; s < cfg.stack; s++) {
-          const xi = x0 + f * (d.w + (f > 0 ? gapCm : 0));
-          const zi = z0 + c * d.d;
-          clones.push({ xi, zi, s });
-        }
+    for (let f = 0; f < cfg.facing; f++) {
+      const xi = x0 + f * (d.w + (f > 0 ? gapCm : 0));
+      for (let s = 0; s < cfg.stack; s++) {
+        clones.push({ x: xi, s });
       }
     }
 
     setItems(prev => {
-      const groupId = baseItem.group || baseItem.id;
-      // Remove previous clones from the same group (keep none)
-      const withoutGroup = prev.filter(p => (p.group || p.id) !== groupId || p.id === baseItem.id);
-      const base = withoutGroup.find(p => p.id === baseItem.id);
+      const groupToken = groupId;
+      const withoutGroup = prev.filter(p => (p.group || p.id) !== groupToken || p.id === baseItem.id);
+      const base = withoutGroup.find(p => p.id === baseItem.id) || baseItem;
       const rest = withoutGroup.filter(p => p.id !== baseItem.id);
 
-      const newItems = [];
-      clones.forEach((cl, idx) => {
+      const newItems = clones.map((cl, idx) => {
         if (idx === 0 && base) {
-          newItems.push({ ...base, group: groupId, arr: cfg, row: rowIndex, x: cl.xi, z: cl.zi, s: cl.s });
-        } else {
-          newItems.push({ id: uid(), group: groupId, typeId: baseItem.typeId, rot: baseItem.rot, arr: cfg, row: rowIndex, x: cl.xi, z: cl.zi, s: cl.s });
+          return { ...base, group: groupToken, arr: cfg, row: rowIndex, x: cl.x, s: cl.s };
         }
+        return { id: uid(), group: groupToken, typeId: baseItem.typeId, rot: baseItem.rot, arr: cfg, row: rowIndex, x: cl.x, s: cl.s };
       });
-      const next = [...rest, ...newItems];
-      return next;
+
+      return [...rest, ...newItems];
     });
 
     setStatus('Edited');
     setTimeout(saveAll, 0);
-    setToast(`Placed ${cfg.facing * cfg.capacity * cfg.stack} unit(s)`);
+    setToast(`Placed ${cfg.facing * cfg.stack} unit(s)`);
     setTimeout(() => setToast(''), 1200);
     return true;
-  }, [findAvailableZ, getDims, saveAll, scale, shelf.rows, shelf.width]);
+  }, [findFirstFreeX, getDims, saveAll, scale, shelf.rows, shelf.width]);
 
   // Arrange items of chosen type on a specific row based on configuration
   const arrangeOnRow = useCallback((rowIndex, typeId, cfg) => {
     const t = types.find(tt => tt.id === typeId);
     const row = shelf.rows[rowIndex];
     if (!t || !row) return false;
-    const d = { w: t.w, h: t.h, d: t.d };
+    const d = { w: t.w, h: t.h };
     const gapCm = (cfg.gapPx || 0) / Math.max(0.0001, scale);
 
     const existing = items.filter(it => it.row === rowIndex && it.typeId === typeId);
 
-    // Helper to test if a candidate unit fits considering collisions
-    const canPlaceAt = (x, z, group) => {
-      const dummy = { id: 'tmp', typeId, rot: false, group };
-      return fitsInRow(dummy, rowIndex, x, z);
-    };
+    const usedW = cfg.facing * d.w + (cfg.facing - 1) * gapCm;
+    const usedH = cfg.stack * d.h;
+    if (usedW > shelf.width + EPS || usedH > row.height + EPS) {
+      setToast('Configuration exceeds shelf bounds');
+      setTimeout(() => setToast(''), 1600);
+      return false;
+    }
 
     // If there are existing items of this type on the row, extend them
     if (existing.length > 0) {
       const minX = Math.min(...existing.map(e => e.x));
-      const minZ = Math.min(...existing.map(e => e.z));
       const stepX = d.w + gapCm;
-      const stepZ = d.d;
       // Choose most common group to extend; if none, create one
       const freq = new Map();
       for (const e of existing) { if (e.group) freq.set(e.group, (freq.get(e.group) || 0) + 1); }
@@ -567,23 +558,20 @@ const App = () => {
       } else {
         groupId = uid();
       }
-      // Build a set of occupied x|z|s for this type on row
-      const occ = new Set(existing.map(e => `${e.x.toFixed(3)}|${e.z.toFixed(3)}|${Number(e.s||0)}`));
+      // Build a set of occupied x|s for this type on row
+      const occ = new Set(existing.map(e => `${e.x.toFixed(3)}|${Number(e.s || 0)}`));
 
       const additions = [];
       for (let f = 0; f < cfg.facing; f++) {
         const x = minX + f * stepX;
-        if (x + d.w > shelf.width + 1e-6) break;
-        for (let c = 0; c < cfg.capacity; c++) {
-          const z = minZ + c * stepZ;
-          if (z + d.d > row.depth + 1e-6) break;
-          for (let s = 0; s < cfg.stack; s++) {
-            const key = `${x.toFixed(3)}|${z.toFixed(3)}|${s}`;
-            if (occ.has(key)) continue; // already present
-            if (!canPlaceAt(x, z, groupId)) continue; // collision with others
-            additions.push({ id: uid(), group: groupId, typeId, rot: false, arr: cfg, row: rowIndex, x, z, s });
-            occ.add(key);
-          }
+        if (x + d.w > shelf.width + EPS) break;
+        for (let s = 0; s < cfg.stack; s++) {
+          const key = `${x.toFixed(3)}|${s}`;
+          if (occ.has(key)) continue;
+          const dummy = { id: 'tmp', typeId, rot: false, group: groupId, s };
+          if (!fitsInRow(dummy, rowIndex, x, s, null)) continue;
+          additions.push({ id: uid(), group: groupId, typeId, rot: false, arr: cfg, row: rowIndex, x, s });
+          occ.add(key);
         }
       }
 
@@ -608,46 +596,27 @@ const App = () => {
     }
 
     // Otherwise, place a new block at first free spot (original behavior)
-    const usedW = cfg.facing * d.w + (cfg.facing - 1) * gapCm;
-    const usedD = cfg.capacity * d.d;
-    const usedH = cfg.stack * d.h;
-    if (usedW > shelf.width + 1e-6 || usedD > row.depth + 1e-6 || usedH > row.height + 1e-6) {
-      setToast('Configuration exceeds shelf bounds');
-      setTimeout(() => setToast(''), 1600);
-      return false;
-    }
-    let placed = null;
-    const maxX = Math.max(0, shelf.width - usedW);
-    for (let x0 = 0; x0 <= maxX + 1e-6; x0 += 1) {
-      const z0 = findAvailableZ(rowIndex, x0, usedW, usedD, null);
-      if (z0 == null) continue;
-      placed = { x0, z0 };
-      break;
-    }
-    if (!placed) {
+    const x0 = findFirstFreeX(rowIndex, usedW, null);
+    if (x0 == null) {
       setToast('No free space found on this row');
       setTimeout(() => setToast(''), 1600);
       return false;
     }
-    const { x0, z0 } = placed;
     const groupId = uid();
     const newItems = [];
-    for (let c = 0; c < cfg.capacity; c++) {
-      for (let f = 0; f < cfg.facing; f++) {
-        for (let s = 0; s < cfg.stack; s++) {
-          const xi = x0 + f * (d.w + (f > 0 ? gapCm : 0));
-          const zi = z0 + c * d.d;
-          newItems.push({ id: uid(), group: groupId, typeId, rot: false, arr: cfg, row: rowIndex, x: xi, z: zi, s });
-        }
+    for (let f = 0; f < cfg.facing; f++) {
+      const xi = x0 + f * (d.w + (f > 0 ? gapCm : 0));
+      for (let s = 0; s < cfg.stack; s++) {
+        newItems.push({ id: uid(), group: groupId, typeId, rot: false, arr: cfg, row: rowIndex, x: xi, s });
       }
     }
     setItems(prev => [...prev, ...newItems]);
     setStatus('Edited');
     setTimeout(saveAll, 0);
-    setToast(`Placed ${cfg.facing * cfg.capacity * cfg.stack} unit(s)`);
+    setToast(`Placed ${cfg.facing * cfg.stack} unit(s)`);
     setTimeout(() => setToast(''), 1200);
     return true;
-  }, [findAvailableZ, fitsInRow, items, saveAll, scale, shelf.rows, shelf.width, types]);
+  }, [findFirstFreeX, fitsInRow, items, saveAll, scale, shelf.rows, shelf.width, types]);
 
   return (
     <div className={`shelf-sim ${panelOpen ? 'panel-open' : ''}`} style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: 'radial-gradient(1200px 600px at 70% -10%, #1b2230, #0f1115 60%)', color: '#e7ecf3' }} onMouseMoveCapture={(e) => setClientPos({ x: e.clientX, y: e.clientY })}>
@@ -785,25 +754,6 @@ const App = () => {
                 />
               </div>
               <div>
-                <label>Default Depth (cm)</label>
-                <input
-                  type="number"
-                  min={5}
-                  value={depthInput}
-                  onChange={e => setDepthInput(e.target.value)}
-                  onBlur={() => {
-                    const d = Math.max(5, Number(depthInput) || majorityDepth());
-                    // Apply to all rows on blur so it's actually customizable
-                    setShelf(s => ({ ...s, rows: s.rows.map(r => ({ ...r, depth: d })) }));
-                    setStatus('Edited');
-                    setTimeout(() => { validateAllItems(); saveAll(); }, 0);
-                  }}
-                  onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-                />
-              </div>
-            </div>
-            <div className="row-grid">
-              <div>
                 <label>Row Count</label>
                 <input
                   id="rowCount"
@@ -814,26 +764,25 @@ const App = () => {
                   onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
                 />
               </div>
-              <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8 }}>
-                <button className="btn" style={{ width: '100%' }} onClick={() => {
-                  const rc = Math.max(1, Number(rowCountInput) || 1);
-                  const d = Math.max(5, Number(depthInput) || majorityDepth() || 50);
-                  const hDefault = 40;
-                  setShelf(s => ({ ...s, rows: Array.from({ length: rc }, () => ({ height: hDefault, depth: d })) }));
-                  setStatus('Edited');
-                  setTimeout(() => { validateAllItems(); saveAll(); }, 0);
-                }}>Rebuild rows</button>
-              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, marginTop: 8 }}>
+              <button className="btn" style={{ width: '100%' }} onClick={() => {
+                const rc = Math.max(1, Number(rowCountInput) || 1);
+                const hDefault = 40;
+                setShelf(s => ({ ...s, rows: Array.from({ length: rc }, () => ({ height: hDefault })) }));
+                setStatus('Edited');
+                setTimeout(() => { validateAllItems(); saveAll(); }, 0);
+              }}>Rebuild rows</button>
             </div>
             <div className="divider"></div>
             <div className="list">
               {shelf.rows.map((row, idx) => (
-                <div key={idx} className="type-card" style={{ gridTemplateColumns: '1fr 1fr' }}>
+                <div key={idx} className="type-card" style={{ gridTemplateColumns: '1fr' }}>
                   <div>
                     <div className="type-title">Row {idx + 1}</div>
-                    <div className="type-meta">Height & Depth (cm)</div>
+                    <div className="type-meta">Height (cm)</div>
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 8 }}>
                     <input type="number" min={5} step={0.5} value={row.height}
                       onChange={e => {
                         const v = Math.max(1, Number(e.target.value) || 10);
@@ -841,18 +790,11 @@ const App = () => {
                         setStatus('Edited');
                         setTimeout(() => { validateAllItems(); saveAll(); }, 0);
                       }} />
-                    <input type="number" min={5} step={0.5} value={row.depth}
-                      onChange={e => {
-                        const v = Math.max(1, Number(e.target.value) || 10);
-                        setShelf(s => ({ ...s, rows: s.rows.map((r, i) => i === idx ? { ...r, depth: v } : r) }));
-                        setStatus('Edited');
-                        setTimeout(() => { validateAllItems(); saveAll(); }, 0);
-                      }} />
                   </div>
                   <div style={{ display: 'flex', gap: 6, gridColumn: '1 / -1', marginTop: 8 }}>
                     <button className="btn" onClick={() => {
                       const r = shelf.rows[idx];
-                      setShelf(s => ({ ...s, rows: [...s.rows.slice(0, idx + 1), { height: r.height, depth: r.depth }, ...s.rows.slice(idx + 1)] }));
+                      setShelf(s => ({ ...s, rows: [...s.rows.slice(0, idx + 1), { height: r.height }, ...s.rows.slice(idx + 1)] }));
                       setStatus('Edited');
                       setTimeout(() => { validateAllItems(); saveAll(); }, 0);
                     }}>Copy</button>
@@ -860,7 +802,7 @@ const App = () => {
                       setShelf(s => {
                         const next = s.rows.slice();
                         next.splice(idx, 1);
-                        return { ...s, rows: next.length ? next : [{ height: 40, depth: majorityDepth() }] };
+                        return { ...s, rows: next.length ? next : [{ height: 40 }] };
                       });
                       setStatus('Edited');
                       setTimeout(() => { validateAllItems(); saveAll(); }, 0);
@@ -887,15 +829,9 @@ const App = () => {
                 <input id="pH" type="number" step={0.1} min={1} defaultValue={30} />
               </div>
             </div>
-            <div className="row-grid">
-              <div>
-                <label>D (cm)</label>
-                <input id="pD" type="number" step={0.1} min={1} defaultValue={10} />
-              </div>
-              <div>
-                <label>Color (fallback)</label>
-                <input id="pColor" type="text" defaultValue="#6aa8ff" />
-              </div>
+            <div>
+              <label>Color (fallback)</label>
+              <input id="pColor" type="text" defaultValue="#6aa8ff" />
             </div>
             <label>Image URL (optional)</label>
             <input id="pImg" type="text" placeholder="https://…" />
@@ -904,11 +840,10 @@ const App = () => {
                 const name = String(document.getElementById('pName')?.value || 'Product').trim();
                 const w = Number(document.getElementById('pW')?.value) || 10;
                 const h = Number(document.getElementById('pH')?.value) || 10;
-                const d = Number(document.getElementById('pD')?.value) || 5;
-                if (w <= 0 || h <= 0 || d <= 0) return;
+                if (w <= 0 || h <= 0) return;
                 const color = String(document.getElementById('pColor')?.value || '#6aa8ff');
                 const img = String(document.getElementById('pImg')?.value || '').trim();
-                setTypes(prev => [...prev, { id: uid(), name, w, h, d, color, img }]);
+                setTypes(prev => [...prev, { id: uid(), name, w, h, color, img }]);
                 setStatus('Edited');
                 setTimeout(saveAll, 0);
               }}>Add Type</button>
@@ -930,12 +865,12 @@ const App = () => {
                   <div className="swatch" style={t.img ? { backgroundImage: `url('${cssEscapeUrl(t.img)}')` } : { background: t.color }} />
                   <div>
                     <div className="type-title">{t.name}</div>
-                    <div className="type-meta">{t.w}×{t.h}×{t.d} cm</div>
+                    <div className="type-meta">{t.w}×{t.h} cm</div>
                   </div>
                   <div style={{ display: 'grid', gap: 6 }}>
                     <button className="btn" onClick={() => {
                       const typeId = t.id;
-                      setItems(prev => [...prev, { id: uid(), typeId, row: null, x: 0, z: 0 }]);
+                      setItems(prev => [...prev, { id: uid(), typeId, row: null, x: 0, s: 0 }]);
                       setTimeout(saveAll, 0);
                     }}>Spawn</button>
                     <button className="btn bad" onClick={() => {
@@ -970,7 +905,7 @@ const App = () => {
                     <div className="backshade"></div>
                     <div className="plane"></div>
                     <div className="lip"></div>
-                    <div className="measure">{shelf.width}cm · {row.height}cm / {row.depth}cm</div>
+                    <div className="measure">{shelf.width}cm · {row.height}cm</div>
                     {items.filter(it => it.row === idx).map(it => {
                       const t = types.find(tt => tt.id === it.typeId);
                       if (!t) return null;
@@ -979,18 +914,17 @@ const App = () => {
                       const left = cm2px(it.x);
                       const stackIndex = Number(it.s || 0);
                       const top = cm2px(row.height - (stackIndex + 1) * dms.h);
-                      const brightness = 1 - 0.4 * clamp(it.z / Math.max(1, row.depth), 0, 1);
-                      const zLayer = 10000 - Math.floor(it.z * 10);
+                      const zIndex = 100000 + idx * 1000 + stackIndex;
                       return (
                         <DraggableItem
                           key={it.id}
                           it={it}
                           dims={{ w, h, left, top }}
-                          styleExtra={{ filter: `brightness(${brightness.toFixed(3)})`, zIndex: 100000 + idx * 10000 + zLayer + stackIndex }}
+                          styleExtra={{ zIndex }}
                           onDoubleClick={() => toggleRotate(it)}
                         >
                           <div className="img" style={t.img ? { backgroundImage: `url('${cssEscapeUrl(t.img)}')` } : { background: t.color }} />
-                          <div className="label">{t.name} — {dms.w}×{dms.h}×{dms.d}cm {it.rot ? '(rot)' : ''}</div>
+                          <div className="label">{t.name} — {dms.w}×{dms.h}cm {it.rot ? '(rot)' : ''}</div>
                         </DraggableItem>
                       );
                     })}
@@ -1071,8 +1005,8 @@ const App = () => {
           open={panelOpen}
           types={types}
           initialTypeId={types[0]?.id}
-          initial={{ facing: 1, gapPx: 0, capacity: 1, stack: 1 }}
-          shelfDims={{ width: shelf.width, height: shelf.rows[selectedRow]?.height || 0, depth: shelf.rows[selectedRow]?.depth || 0 }}
+          initial={{ facing: 1, gapPx: 0, stack: 1 }}
+          shelfDims={{ width: shelf.width, height: shelf.rows[selectedRow]?.height || 0 }}
           pxPerCm={scale}
           onApply={({ cfg, typeId }) => { arrangeOnRow(selectedRow, typeId, cfg); setPanelOpen(false); setSelectedRow(null); }}
           onCancel={() => { setPanelOpen(false); setSelectedRow(null); }}
