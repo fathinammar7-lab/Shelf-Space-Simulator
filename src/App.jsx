@@ -45,6 +45,9 @@ const getOrientedDimensions = (type, rotated) => {
   return rotated ? { w: type.h, h: type.w } : { w: type.w, h: type.h };
 };
 
+const getItemX = (item) => (typeof item.x === 'number' ? item.x : 0);
+const getItemY = (item) => (typeof item.y === 'number' ? item.y : 0);
+
 const ShelfRow = ({ idx, row, rowsRef, cm2px, highlight, invalid, children }) => {
   const { setNodeRef } = useDroppable({ id: `row-${idx}` });
   const assignRef = useCallback((node) => {
@@ -129,6 +132,7 @@ const App = () => {
           typeId: it.typeId,
           row: typeof it.row === 'number' ? it.row : null,
           x: typeof it.x === 'number' ? it.x : 0,
+          y: typeof it.y === 'number' ? it.y : 0,
           rotated: !!it.rotated
         }));
         setItems(normalized);
@@ -207,7 +211,7 @@ const App = () => {
     });
   }, [shelf.rows, typeMap, types]);
 
-  const fitsInRow = useCallback((item, rowIndex, x, sourceItems = items) => {
+  const fitsInRow = useCallback((item, rowIndex, x, y, sourceItems = items) => {
     const t = typeMap.get(item.typeId); if (!t) return false;
     const row = shelf.rows[rowIndex]; if (!row) return false;
     const { w, h } = getOrientedDimensions(t, !!item.rotated);
@@ -215,21 +219,74 @@ const App = () => {
     if (w > shelf.width) return false;
     if (x < 0) return false;
     if (x + w > shelf.width) return false;
+    if (y < 0) return false;
+    if (y + h > row.height) return false;
     const targetStart = x;
     const targetEnd = x + w;
+    const targetBottom = y;
+    const targetTop = y + h;
     for (const other of sourceItems) {
       if (other.id === item.id) continue; if (other.row !== rowIndex) continue;
       const to = typeMap.get(other.typeId); if (!to) continue;
       const otherDims = getOrientedDimensions(to, !!other.rotated);
-      const otherStart = typeof other.x === 'number' ? other.x : 0;
+      const otherStart = getItemX(other);
       const otherEnd = otherStart + otherDims.w;
+      const otherBottom = getItemY(other);
+      const otherTop = otherBottom + otherDims.h;
       const overlapX = !(targetEnd <= otherStart || targetStart >= otherEnd);
-      if (overlapX) return false;
+      const overlapY = !(targetTop <= otherBottom || targetBottom >= otherTop);
+      if (overlapX && overlapY) return false;
     }
     return true;
   }, [items, shelf.rows, shelf.width, typeMap]);
 
-  const proposePlacement = useCallback((item, rowInfo, clientX) => {
+  const resolveVerticalPlacement = useCallback((item, rowIndex, x, desiredY, sourceItems = items) => {
+    const t = typeMap.get(item.typeId);
+    const row = shelf.rows[rowIndex];
+    if (!t || !row) return { y: 0, valid: false };
+    const dims = getOrientedDimensions(t, !!item.rotated);
+    const maxY = row.height - dims.h;
+    if (maxY < 0) return { y: 0, valid: false };
+
+    const clampedDesired = clamp(typeof desiredY === 'number' ? desiredY : 0, 0, maxY);
+
+    const relevantTops = [];
+    for (const other of sourceItems) {
+      if (other.id === item.id || other.row !== rowIndex) continue;
+      const to = typeMap.get(other.typeId);
+      if (!to) continue;
+      const otherDims = getOrientedDimensions(to, !!other.rotated);
+      const otherStart = getItemX(other);
+      const otherEnd = otherStart + otherDims.w;
+      if (x + dims.w <= otherStart || x >= otherEnd) continue;
+      const otherTop = getItemY(other) + otherDims.h;
+      relevantTops.push(otherTop);
+    }
+
+    const candidateSet = new Set([clampedDesired, 0, maxY]);
+    relevantTops.forEach(top => {
+      const yVal = clamp(top, 0, maxY);
+      candidateSet.add(yVal);
+    });
+
+    const candidates = Array.from(candidateSet)
+      .filter(y => y >= 0 && y <= maxY)
+      .sort((a, b) => {
+        const diff = Math.abs(a - clampedDesired) - Math.abs(b - clampedDesired);
+        if (Math.abs(diff) > 1e-6) return diff;
+        return a - b;
+      });
+
+    for (const y of candidates) {
+      if (fitsInRow(item, rowIndex, x, y, sourceItems)) {
+        return { y, valid: true };
+      }
+    }
+
+    return { y: clampedDesired, valid: false };
+  }, [fitsInRow, items, shelf.rows, typeMap]);
+
+  const proposePlacement = useCallback((item, rowInfo, clientX, clientY) => {
     const t = typeMap.get(item.typeId); if (!t) return { valid: false, rowIndex: rowInfo.index, x: 0 };
     const dims = getOrientedDimensions(t, !!item.rotated);
     const { rect, index } = rowInfo;
@@ -240,10 +297,13 @@ const App = () => {
     }
     let x = px2cm(localXpx) - dims.w / 2; x = clamp(x, 0, shelf.width - dims.w);
 
-    const candidate = { ...item, x };
-    const valid = fitsInRow(candidate, index, x);
-    return { valid, rowIndex: index, x };
-  }, [fitsInRow, px2cm, shelf.width, typeMap]);
+    const localYpx = clamp(clientY - rect.top, 0, rect.height);
+    const localYcmFromTop = px2cm(localYpx);
+    const desiredY = rowInfo.row.height - localYcmFromTop - dims.h / 2;
+    const { y, valid } = resolveVerticalPlacement(item, index, x, desiredY, items);
+
+    return { valid, rowIndex: index, x, y };
+  }, [items, px2cm, resolveVerticalPlacement, shelf.width, typeMap]);
 
   const findRowUnderPointer = useCallback((clientX, clientY) => {
     for (const [index, el] of rowsRef.current.entries()) {
@@ -261,7 +321,7 @@ const App = () => {
       let removed = 0;
       const next = prev.filter(it => {
         if (it.row === null) return true;
-        const ok = fitsInRow(it, it.row, typeof it.x === 'number' ? it.x : 0, prev);
+        const ok = fitsInRow(it, it.row, getItemX(it), getItemY(it), prev);
         if (!ok) removed++;
         return ok;
       });
@@ -331,8 +391,8 @@ const App = () => {
     let invalid = false;
     const dragItem = dragState.item;
     if (rowInfo && dragItem) {
-      const prop = proposePlacement(dragItem, rowInfo, pointer.x);
-      text = `Row ${rowInfo.index + 1} · x:${prop.x.toFixed(1)}cm ${prop.valid ? '✅ fits' : '❌ no fit'}`;
+      const prop = proposePlacement(dragItem, rowInfo, pointer.x, pointer.y);
+      text = `Row ${rowInfo.index + 1} · x:${prop.x.toFixed(1)}cm y:${(prop.y ?? 0).toFixed(1)}cm ${prop.valid ? '✅ fits' : '❌ no fit'}`;
       invalid = !prop.valid;
       setHoverRow({ index: rowInfo.index, invalid });
     } else {
@@ -365,9 +425,9 @@ const App = () => {
     } : null);
 
     if (rowInfo && pointerForPlacement) {
-      const prop = proposePlacement(dragItem, rowInfo, pointerForPlacement.x);
+      const prop = proposePlacement(dragItem, rowInfo, pointerForPlacement.x, pointerForPlacement.y);
       if (prop.valid) {
-        setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: prop.rowIndex, x: prop.x } : p));
+        setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: prop.rowIndex, x: prop.x, y: prop.y ?? 0 } : p));
         setStatus('Edited');
         setTimeout(saveAll, 0);
         cleanupDrag();
@@ -379,7 +439,7 @@ const App = () => {
       return;
     }
 
-    setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: null, x: 0 } : p));
+    setItems(prev => prev.map(p => p.id === dragItem.id ? { ...p, row: null, x: 0, y: 0 } : p));
     setStatus('Edited');
     setTimeout(saveAll, 0);
     cleanupDrag();
@@ -413,10 +473,14 @@ const App = () => {
       const clampedX = clamp(baseX, 0, maxX);
       const candidate = { ...current, rotated: nextRotated, x: clampedX };
       const simulated = prev.map((p, i) => i === idx ? candidate : p);
-      if (!fitsInRow(candidate, candidate.row, clampedX, simulated)) {
+      const rowHeight = shelf.rows[current.row]?.height ?? dims.h;
+      const desiredY = clamp(getItemY(current), 0, Math.max(0, rowHeight - dims.h));
+      const placement = resolveVerticalPlacement(candidate, candidate.row, clampedX, desiredY, simulated);
+      if (!placement.valid) {
         failed = true;
         return prev;
       }
+      candidate.y = placement.y;
       rotated = true;
       const next = prev.slice();
       next[idx] = candidate;
@@ -480,14 +544,13 @@ const App = () => {
         let placed = false;
         for (const start of sortedStarts) {
           const x = clamp(start, 0, maxStart);
-          const candidate = { ...baseItem, x };
-          const simulated = [...working, candidate];
-          if (fitsInRow(candidate, rowIndex, x, simulated)) {
-            working.push(candidate);
-            addedItems.push(candidate);
-            placed = true;
-            break;
-          }
+          const placement = resolveVerticalPlacement(baseItem, rowIndex, x, 0, working);
+          if (!placement.valid) continue;
+          const candidate = { ...baseItem, x, y: placement.y };
+          working.push(candidate);
+          addedItems.push(candidate);
+          placed = true;
+          break;
         }
         if (!placed) {
           result = { success: false, added: addedItems.length };
@@ -873,7 +936,7 @@ const App = () => {
                   <div style={{ display: 'grid', gap: 6 }}>
                     <button className="btn" onClick={() => {
                       const typeId = t.id;
-                      setItems(prev => [...prev, { id: uid(), typeId, row: null, x: 0, rotated: false }]);
+                      setItems(prev => [...prev, { id: uid(), typeId, row: null, x: 0, y: 0, rotated: false }]);
                       setTimeout(saveAll, 0);
                     }}>Spawn</button>
                     <button className="btn bad" onClick={() => {
@@ -912,8 +975,9 @@ const App = () => {
                       const dims = getOrientedDimensions(t, !!it.rotated);
                       const w = cm2px(dims.w);
                       const h = cm2px(dims.h);
-                      const left = cm2px(typeof it.x === 'number' ? it.x : 0);
-                      const top = cm2px(row.height) - h;
+                      const baseY = getItemY(it);
+                      const left = cm2px(getItemX(it));
+                      const top = cm2px(Math.max(0, row.height - (baseY + dims.h)));
                       return (
                         <DraggableItem
                           key={it.id}
